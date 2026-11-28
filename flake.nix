@@ -5,16 +5,16 @@
 
   outputs = { nixpkgs, ... }:
     let
-      version = "1.1.0";
+      version = "1.3.1";
 
       sources = {
         x86_64-linux = {
           suffix = "";
-          hash = "sha256-sT4V8ZUA0j0/FpG7N373Uk+6YdEQaDKCp8GhPDi/JB0=";
+          hash = "sha256-MQTPaGe/RIznzcEs+gtiGSeSiIjqPQQvvs5IaMUzK44=";
         };
         aarch64-linux = {
           suffix = "-arm64";
-          hash = "sha256-W7EBCZY1F3NVK0Qq2CCDJOipjCuUlCm88siy6n42aJE=";
+          hash = "sha256-Sz9bz62EnqZ6B3VoCK6sdl1INaAZFN5Cv051+BWKDsw=";
         };
       };
 
