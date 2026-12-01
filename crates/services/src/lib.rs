@@ -51,6 +51,8 @@ pub mod mangohud;
 pub mod media;
 pub mod mods;
 mod network;
+pub mod news;
+pub mod news_feeds;
 pub mod optiscaler;
 mod other_launchers;
 pub mod play_status;
@@ -79,6 +81,7 @@ pub mod steam_overlay;
 pub mod steam_reception;
 mod steam_shortcuts;
 mod steam_tags;
+mod steamgrid;
 pub mod storage;
 mod store_facts;
 pub mod sunshine;
@@ -89,6 +92,7 @@ pub mod updates;
 pub mod user_actions;
 pub mod userdata;
 mod vndb;
+pub mod web_downloads;
 mod windows_files;
 
 use std::collections::BTreeMap;
@@ -129,11 +133,19 @@ pub use games::{
 };
 pub use igdb::IgdbStatus;
 pub use irori_engines::rom_sources::{Plan as RomPlan, RomSource, SourceKind as RomSourceKind};
-pub use irori_steam_api::StoreHit as SteamHit;
+pub use irori_extras::news_feeds::{
+    ArticleContent, CustomFeed, FeedArticle, FeedFetchResult, NewsFeedsConfig, PRESET_FEEDS,
+    validate_feed_url,
+};
+pub use irori_steam_api::{
+    NewsKind, ReleaseFeedKind, SteamNewsItem, StoreHit as SteamHit, StoreReleaseItem,
+};
 pub use journal::{Journal, JournalEntry, LeftOff};
 pub use library::{LibraryFilter, LibrarySnapshot, LibrarySort, StoreFilter};
 pub use ludusavi::{BackupItem, GameBackups, LudusaviInfo, RestorePlan, SavesDone, SavesKeeper};
 pub use mods::{FomodPrompt, InstallOutcome, ModProgress, ModsView, ScriptExtender, supports_mods};
+pub use news::{GameNewsEntry, GameNewsResult, NewsFeedSnapshot, NewsScope};
+pub use news_feeds::ReleasesSnapshot;
 pub use optiscaler::{OptiscalerInstallParams, OptiscalerStatus};
 pub use play_status::{EffectiveStatus, PlayStatus, PlayStatusRecord, StatusChange, StatusHistory};
 pub use power::{Permission, PowerAction, PowerSystem};
@@ -162,6 +174,11 @@ pub use updates::{
     PreviousBuild,
 };
 pub use userdata::{BulkSnapshot, UserData, UserDataService};
+pub use web_downloads::{
+    Aria2Status, DownloadSource, PostAction, SideloadBridge, SideloadCandidate, TorrentFileEntry,
+    TorrentPreview, WebDownload, WebDownloadId, WebDownloadKind, WebDownloadRequest,
+    WebDownloadSnapshot, WebDownloadState,
+};
 pub use windows_files::{can_open_windows_files_by_default, opens_windows_files};
 
 /// Whether a store's library refresh reads only this computer while Irori
@@ -170,7 +187,7 @@ pub use windows_files::{can_open_windows_files_by_default, opens_windows_files};
 fn refreshes_offline(runner: Runner) -> bool {
     matches!(
         runner,
-        Runner::Steam | Runner::Launchers | Runner::Emulation | Runner::Sideload
+        Runner::Steam | Runner::Launchers | Runner::Emulation | Runner::Sideload | Runner::Recomp
     )
 }
 
@@ -217,6 +234,13 @@ pub struct Inner {
     downloads_wake: Notify,
     files: Mutex<files::FilesState>,
     files_wake: Notify,
+    rate_limiter: irori_depot::SharedRateLimiter,
+    web_downloads: Mutex<web_downloads::WebDownloadsState>,
+    web_downloads_wake: Notify,
+    web_downloads_progress_wake: Notify,
+    web_extract_slots: Arc<tokio::sync::Semaphore>,
+    aria2: Arc<web_downloads::aria2::Aria2Supervisor>,
+    sideload_bridge: RwLock<Option<Arc<dyn web_downloads::SideloadBridge>>>,
     running: Mutex<BTreeMap<irori_core::GameId, games::RunningGame>>,
     /// Game sessions running or still ending (saves, mods), which powering
     /// off waits for ([`power::OpenSession`]).
@@ -234,6 +258,8 @@ pub struct Inner {
     isolated: bool,
     /// The queue was paused by [`Backend::pause_downloads_while_offline`].
     auto_paused: AtomicBool,
+    /// Web downloads were paused by [`Backend::pause_downloads_while_offline`].
+    web_auto_paused: AtomicBool,
     /// The computer is kept awake for downloads after the screen was turned
     /// off (`screen.rs`).
     screen_off_hold: AtomicBool,
@@ -266,6 +292,8 @@ pub struct Inner {
     vndb: vndb::VndbState,
     /// Optional personal GG.deals API key.
     ggdeals: ggdeals::GgDealsState,
+    /// Optional personal SteamGridDB API key (`irori_secrets`).
+    steamgrid: steamgrid::SteamGridState,
 }
 
 impl Deref for Backend {
@@ -327,11 +355,23 @@ impl Backend {
         if !isolated {
             settings.drive_network_policy();
         }
+        // On a brand-new desktop install (outside Steam Game Mode), keep local
+        // Steam detection off until the user opts in during onboarding, Stores,
+        // or Accounts. Existing configs, tests, and Game Mode stay unaffected.
+        if interactive
+            && !isolated
+            && settings.is_fresh_install()
+            && !irori_core::platform::in_steam_gamepad_ui()
+        {
+            settings.update_app(|s| s.steam_local = false);
+        }
         let settings_fn: irori_core::SettingsFn = {
             let settings = settings.clone();
             Arc::new(move || settings.app())
         };
         let stores = make_stores(bus.clone(), settings_fn);
+        let initial_speed_bps = u64::from(settings.app().max_download_speed) * 1024;
+        let allow_web_auto_start = interactive && !isolated;
         let backend = Backend(Arc::new(Inner {
             rt,
             settings,
@@ -349,6 +389,13 @@ impl Backend {
             downloads_wake: Notify::new(),
             files: Mutex::new(files::FilesState::default()),
             files_wake: Notify::new(),
+            rate_limiter: irori_depot::SharedRateLimiter::new(initial_speed_bps),
+            web_downloads: Mutex::new(web_downloads::WebDownloadsState::load(allow_web_auto_start)),
+            web_downloads_wake: Notify::new(),
+            web_downloads_progress_wake: Notify::new(),
+            web_extract_slots: Arc::new(tokio::sync::Semaphore::new(1)),
+            aria2: web_downloads::aria2::Aria2Supervisor::new(),
+            sideload_bridge: RwLock::new(None),
             running: Mutex::new(BTreeMap::new()),
             open_sessions: tokio::sync::watch::Sender::new(0),
             power_system: RwLock::new(Arc::new(power::ThisSystem)),
@@ -358,6 +405,7 @@ impl Backend {
             online: AtomicBool::new(true),
             isolated,
             auto_paused: AtomicBool::new(false),
+            web_auto_paused: AtomicBool::new(false),
             screen_off_hold: AtomicBool::new(false),
             steam_shortcuts_shown: std::sync::atomic::AtomicUsize::new(0),
             presence: discord::Presence::default(),
@@ -374,6 +422,7 @@ impl Backend {
             igdb: Default::default(),
             vndb: Default::default(),
             ggdeals: Default::default(),
+            steamgrid: Default::default(),
             bus,
         }));
         irori_runtime::set_hooks(Arc::new(hooks::KnownFixHooks {
@@ -461,9 +510,113 @@ impl Backend {
         let was_online = self.is_online_now();
         let online = self.check_connectivity().await;
         self.pause_downloads_while_offline(was_online, online);
+        if self.working_offline() {
+            self.aria2.shutdown().await;
+        }
         if online && !was_online {
             self.downloads_wake.notify_one();
+            self.web_downloads_wake.notify_one();
         }
+    }
+
+    /// Inject the sideload scanning/registration bridge from the app crate.
+    pub fn set_sideload_bridge(&self, bridge: Arc<dyn web_downloads::SideloadBridge>) {
+        *self.sideload_bridge.write() = Some(bridge);
+    }
+
+    /// Shared dynamic bandwidth limiter used across store, file, and direct web downloads.
+    pub fn shared_rate_limiter(&self) -> irori_depot::SharedRateLimiter {
+        self.rate_limiter.clone()
+    }
+
+    /// Pause both store downloads and web/torrent downloads together.
+    pub fn pause_all_downloads(&self) {
+        self.auto_paused.store(false, Ordering::Relaxed);
+        self.web_auto_paused.store(false, Ordering::Relaxed);
+        if !self.downloads.lock().active.is_empty() {
+            self.pause_downloads();
+        }
+        if self.web_downloads.lock().has_active() {
+            self.pause_web_downloads();
+        }
+    }
+
+    /// Resume both store downloads and web/torrent downloads together.
+    pub fn resume_all_downloads(&self) {
+        self.auto_paused.store(false, Ordering::Relaxed);
+        self.web_auto_paused.store(false, Ordering::Relaxed);
+        self.resume_downloads();
+        self.resume_web_downloads();
+    }
+
+    /// Whether ANY store download, file extra download, or web download /
+    /// extraction / setup installation is actively running or unpaused in queue.
+    pub fn has_active_transfers(&self) -> bool {
+        let store_active = {
+            let q = self.downloads.lock();
+            !q.paused && !q.active.is_empty()
+        };
+        let files_active = self.files.lock().list.iter().any(FileDownload::is_active);
+        let web_active = self.web_downloads.lock().has_busy_or_unpaused_work();
+        store_active || files_active || web_active
+    }
+
+    /// Gracefully stop active web downloads and shut down any on-demand `aria2c`
+    /// daemon before application exit.
+    pub async fn shutdown(&self) {
+        self.cancel_torrent_preview();
+        self.pause_web_downloads_for_shutdown();
+        self.aria2.shutdown().await;
+    }
+
+    /// Reconcile the dynamic bandwidth budget across `SharedRateLimiter` (`depot`)
+    /// and `aria2c` so combined throughput stays within `1x maxDownloadSpeed`.
+    pub(crate) fn reconcile_bandwidth_limits(&self) {
+        let total_cap = u64::from(self.settings.app().max_download_speed) * 1024;
+        let depot_active = {
+            let store_running = self
+                .downloads
+                .lock()
+                .active
+                .iter()
+                .any(|d| d.state == DownloadState::Running);
+            let file_running = self
+                .files
+                .lock()
+                .list
+                .iter()
+                .any(|f| f.state == FileState::Running);
+            let direct_running = self.web_downloads.lock().has_running_direct();
+            store_running || file_running || direct_running
+        };
+        let aria2_active =
+            self.web_downloads.lock().has_running_bt() || self.aria2.has_active_leases();
+        let (depot_cap, aria2_cap) = split_bandwidth_budget(total_cap, depot_active, aria2_active);
+        self.rate_limiter.set_limit(depot_cap);
+        if aria2_active {
+            let aria2 = self.aria2.clone();
+            self.spawn(async move {
+                aria2.set_global_download_limit(aria2_cap).await;
+            });
+        }
+    }
+
+    pub(crate) fn current_aria2_cap(&self) -> u64 {
+        let total_cap = u64::from(self.settings.app().max_download_speed) * 1024;
+        let depot_active = self
+            .downloads
+            .lock()
+            .active
+            .iter()
+            .any(|d| d.state == DownloadState::Running)
+            || self
+                .files
+                .lock()
+                .list
+                .iter()
+                .any(|f| f.state == FileState::Running)
+            || self.web_downloads.lock().has_running_direct();
+        split_bandwidth_budget(total_cap, depot_active, true).1
     }
 
     /// The connection as last probed, whatever the network mode.
@@ -522,6 +675,10 @@ impl Backend {
             if !interactive || b.isolated {
                 return;
             }
+            // Migrate or warm any saved SteamGridDB key off the UI thread.
+            let sgdb = b.clone();
+            b.spawn(async move { sgdb.preload_steamgrid_key().await });
+            b.web_downloads_wake.notify_one();
             // The clip shortcut works from the first game on.
             if cfg!(target_os = "linux") && b.settings.app().game.replay.enabled {
                 let shortcut = b.clone();
@@ -546,28 +703,43 @@ impl Backend {
             b.back_up_when_due().await;
             b.check_app_update_when_due().await;
             b.refresh_compat_data().await;
-            if b.settings.app().check_for_updates_on_startup {
+            // Defer unsolicited startup store refreshes until first-run
+            // onboarding finishes (unless a store account is already signed in).
+            let onboarding_done = irori_core::Paths::get()
+                .state_dir()
+                .join("onboarding-done")
+                .exists();
+            let any_account_signed_in = b
+                .stores
+                .values()
+                .any(|s| s.runner().has_account() && s.is_logged_in());
+            if b.settings.app().check_for_updates_on_startup
+                && (onboarding_done || any_account_signed_in)
+            {
                 b.refresh_all(false).await;
             }
             b.check_components_when_due().await;
             b.run_automatic_updates().await;
         });
 
-        // Rebuild the aggregated library when stores or user data change, the
-        // user shows or hides a store, or turns grouping copies or program
-        // icons on or off.
+        // Rebuild the aggregated library when stores or user data change, an
+        // opt-in store or local Steam integration is toggled, or grouping
+        // copies / program icons change.
         let b = self.clone();
         self.spawn(async move {
             let mut rx = b.subscribe();
-            let mut shown = b.settings.app().ui.stores;
+            let mut steam_local = b.settings.app().steam_local;
             // Opt-in stores show their account and games only while on.
-            let switches = |a: &irori_core::AppSettings| [a.zoom_platform, a.itch_io];
+            let switches = |a: &irori_core::AppSettings| [a.zoom_platform, a.itch_io, a.xbox];
             let mut on = switches(&b.settings.app());
             let mut copies = b.settings.app().ui.group_copies;
             let mut icons = b.settings.app().ui.program_icon_art;
             let mut tag_limit = b.settings.app().steam_tag_limit;
             let mut proton_to_steam = b.settings.app().download_proton_to_steam;
             let mut network_mode = b.settings.app().network_mode;
+            let mut max_download_speed = b.settings.app().max_download_speed;
+            let mut web_bittorrent = b.settings.app().web_downloads.bittorrent;
+            let mut web_max_concurrent = b.settings.app().web_downloads.max_concurrent;
             loop {
                 match rx.recv().await {
                     Ok(Event::LibraryChanged(_) | Event::GameChanged(_)) => {
@@ -599,8 +771,25 @@ impl Backend {
                             b.clone()
                                 .spawn(async move { b.follow_network_mode().await });
                         }
+                        if app.max_download_speed != max_download_speed {
+                            max_download_speed = app.max_download_speed;
+                            b.reconcile_bandwidth_limits();
+                        }
+                        if app.web_downloads.bittorrent != web_bittorrent {
+                            let was_bt = web_bittorrent;
+                            web_bittorrent = app.web_downloads.bittorrent;
+                            if was_bt && !web_bittorrent {
+                                b.on_bittorrent_disabled();
+                            } else if web_bittorrent {
+                                b.web_downloads_wake.notify_one();
+                            }
+                        }
+                        if app.web_downloads.max_concurrent != web_max_concurrent {
+                            web_max_concurrent = app.web_downloads.max_concurrent;
+                            b.web_downloads_wake.notify_one();
+                        }
                         let now = switches(&app);
-                        for (runner, (was, is)) in [Runner::Zoom, Runner::Itch]
+                        for (runner, (was, is)) in [Runner::Zoom, Runner::Itch, Runner::Xbox]
                             .into_iter()
                             .zip(on.iter().zip(now))
                         {
@@ -608,13 +797,23 @@ impl Backend {
                                 b.bus.emit(Event::AccountChanged(runner));
                             }
                         }
-                        if app.ui.stores != shown
-                            || now != on
+                        if app.steam_local != steam_local {
+                            steam_local = app.steam_local;
+                            if let Some(steam) = b.store(Runner::Steam) {
+                                let b = b.clone();
+                                b.clone().spawn(async move {
+                                    if let Err(e) = steam.set_active(steam_local).await {
+                                        tracing::warn!("updating Steam local state: {e:#}");
+                                    }
+                                    b.rebuild_library();
+                                });
+                            }
+                        }
+                        if now != on
                             || app.ui.group_copies != copies
                             || app.ui.program_icon_art != icons
                             || app.steam_tag_limit != tag_limit
                         {
-                            shown = app.ui.stores;
                             on = now;
                             copies = app.ui.group_copies;
                             icons = app.ui.program_icon_art;
@@ -666,6 +865,12 @@ impl Backend {
         // Download queue worker.
         let b = self.clone();
         self.spawn(async move { b.download_worker().await });
+
+        // Web & BitTorrent download worker pool + 500ms coalesced progress emitter.
+        let b = self.clone();
+        self.spawn(async move { b.web_download_worker().await });
+        let b = self.clone();
+        self.spawn(async move { b.web_progress_emitter().await });
 
         // Periodic update checks and connectivity.
         if interactive && !self.isolated {
@@ -827,6 +1032,12 @@ impl Backend {
         result
     }
 
+    /// Launch the detected package manager's update command in a detached
+    /// system terminal window (Linux).
+    pub fn run_app_update_in_terminal(&self) -> anyhow::Result<()> {
+        self.app_update.run_in_terminal()
+    }
+
     /// Stop announcing `version` of Irori; a later one is announced again.
     pub fn dismiss_app_update(&self, version: &str) {
         self.app_update.dismiss(version);
@@ -874,35 +1085,66 @@ impl Backend {
         }
     }
 
-    /// Pause the queue when the connection drops and resume it when it
-    /// returns, unless the user paused it themselves.
+    /// Pause store and web download queues when the connection drops and resume
+    /// them when it returns, unless the user paused them themselves.
     fn pause_downloads_while_offline(&self, was_online: bool, online: bool) {
-        if was_online && !online && !self.downloads().paused && self.downloads().current().is_some()
-        {
-            self.auto_paused.store(true, Ordering::Relaxed);
-            self.pause_downloads();
-            let notice = if self.working_offline() {
-                irori_core::Notice::new(irori_core::NoticeLevel::Warning, "Downloads paused")
-                    .message(
-                        "Irori is working offline. Downloads resume when you work online again.",
-                    )
-                    .keys(
-                        "shell.notice.downloads_paused",
-                        Some("shell.notice.downloads_paused_working_offline"),
-                        &[],
-                    )
-            } else {
-                irori_core::Notice::new(irori_core::NoticeLevel::Warning, "Downloads paused")
-                    .message("You're offline. Downloads resume when the connection is back.")
-                    .keys(
-                        "shell.notice.downloads_paused",
-                        Some("shell.notice.downloads_paused_message"),
-                        &[],
-                    )
+        if was_online && !online {
+            let mut paused_any = false;
+            if !self.downloads().paused && self.downloads().current().is_some() {
+                self.auto_paused.store(true, Ordering::Relaxed);
+                self.pause_downloads();
+                paused_any = true;
+            }
+            let web_should_pause = {
+                let web = self.web_downloads.lock();
+                !web.paused
+                    && web.active.iter().any(|w| {
+                        !w.user_paused
+                            && matches!(
+                                w.state,
+                                WebDownloadState::Queued
+                                    | WebDownloadState::FetchingMetadata
+                                    | WebDownloadState::Running
+                            )
+                    })
             };
-            self.bus.notice(notice);
-        } else if online && !was_online && self.auto_paused.swap(false, Ordering::Relaxed) {
-            self.resume_downloads();
+            if web_should_pause {
+                self.web_auto_paused.store(true, Ordering::Relaxed);
+                self.pause_web_downloads_for_offline();
+                paused_any = true;
+            } else {
+                let aria2 = self.aria2.clone();
+                self.spawn(async move { aria2.shutdown().await });
+            }
+            if paused_any {
+                let notice = if self.working_offline() {
+                    irori_core::Notice::new(irori_core::NoticeLevel::Warning, "Downloads paused")
+                        .message(
+                            "Irori is working offline. Downloads resume when you work online again.",
+                        )
+                        .keys(
+                            "shell.notice.downloads_paused",
+                            Some("shell.notice.downloads_paused_working_offline"),
+                            &[],
+                        )
+                } else {
+                    irori_core::Notice::new(irori_core::NoticeLevel::Warning, "Downloads paused")
+                        .message("You're offline. Downloads resume when the connection is back.")
+                        .keys(
+                            "shell.notice.downloads_paused",
+                            Some("shell.notice.downloads_paused_message"),
+                            &[],
+                        )
+                };
+                self.bus.notice(notice);
+            }
+        } else if online && !was_online {
+            if self.auto_paused.swap(false, Ordering::Relaxed) {
+                self.resume_downloads();
+            }
+            if self.web_auto_paused.swap(false, Ordering::Relaxed) {
+                self.resume_web_downloads_from_offline();
+            }
         }
     }
 
@@ -910,12 +1152,15 @@ impl Backend {
         let ok = match decided_online(self.settings.app().network_mode) {
             Some(ok) => ok,
             None if self.isolated => return self.is_online_now(),
-            None => irori_core::http::client()
-                .head("https://www.gstatic.com/generate_204")
-                .timeout(Duration::from_secs(5))
-                .send()
-                .await
-                .is_ok(),
+            None => match crate::network::is_online().await {
+                Some(online) => online,
+                None => irori_core::http::client()
+                    .head("https://www.gstatic.com/generate_204")
+                    .timeout(Duration::from_secs(5))
+                    .send()
+                    .await
+                    .is_ok(),
+            },
         };
         if self.online.swap(ok, Ordering::Relaxed) != ok {
             self.bus.emit(Event::Connectivity(ok));
@@ -955,13 +1200,11 @@ impl Backend {
     }
 
     pub async fn refresh_all(&self, full: bool) {
-        let shown = self.settings.app().ui.stores;
         let offline = self.working_offline();
         let jobs = self
             .stores
             .values()
             .filter(|s| s.is_logged_in() || s.runner() == Runner::Sideload)
-            .filter(|s| shown.shows(s.runner()))
             .filter(|s| !offline || refreshes_offline(s.runner()))
             .map(|s| {
                 let s = s.clone();
@@ -1099,6 +1342,66 @@ impl Backend {
         Ok(())
     }
 
+    /// Enable local Steam library detection (`iroriSteamLocal = true`), scan
+    /// local Steam libraries, and report whether Steam is now available (local
+    /// install found on disk or a Steam account signed in).
+    pub async fn connect_steam_local(&self) -> anyhow::Result<bool> {
+        self.settings.update_app(|s| s.steam_local = true);
+        let Some(steam) = self.store(Runner::Steam) else {
+            return Ok(false);
+        };
+        steam.set_active(true).await?;
+        self.rebuild_library();
+        Ok(steam.is_logged_in())
+    }
+
+    /// Disconnect a single store: sign out every account, stop local Steam
+    /// detection (for Steam), clear embedded store browser cookies, and
+    /// rebuild the library. Installed game files on disk are never deleted.
+    pub async fn disconnect_store(&self, runner: Runner) -> anyhow::Result<()> {
+        self.disconnect_one(runner).await?;
+        self.rebuild_library();
+        Ok(())
+    }
+
+    /// Disconnect every store in `runners` and rebuild the library once.
+    /// Continues across stores if one fails, returning the combined error.
+    pub async fn disconnect_all_stores(&self, runners: &[Runner]) -> anyhow::Result<()> {
+        let mut errors: Vec<String> = Vec::new();
+        for &runner in runners {
+            if let Err(e) = self.disconnect_one(runner).await {
+                errors.push(format!("{}: {e:#}", runner.store_name()));
+            }
+        }
+        self.rebuild_library();
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            anyhow::bail!("{}", errors.join("; "))
+        }
+    }
+
+    async fn disconnect_one(&self, runner: Runner) -> anyhow::Result<()> {
+        // Flip `steam_local` off before `disconnect()` so any internal scan
+        // during optional-account logout skips disk scanning and watchers.
+        if runner == Runner::Steam {
+            self.settings.update_app(|s| s.steam_local = false);
+        }
+        if let Some(store) = self.store(runner) {
+            store.disconnect().await?;
+        }
+        self.forget_expired_login(runner);
+        let profile = irori_core::Paths::get().store_window_dir(runner);
+        let _ = self
+            .spawn_blocking(move || match std::fs::remove_dir_all(&profile) {
+                Ok(()) => Ok(()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(e) => Err(e),
+            })
+            .await;
+        Ok(())
+    }
+
     /// Tell the user about updates that appeared since the last check.
     fn notice_new_updates(&self, new: &[irori_core::GameId]) {
         let notice = match new {
@@ -1167,6 +1470,25 @@ impl Backend {
                 )
                 .account(runner),
         );
+    }
+}
+
+/// Split a total download speed cap (`0` = unlimited) across the native `depot`
+/// engine and `aria2c` so their combined throughput stays within `1x` cap.
+pub(crate) fn split_bandwidth_budget(
+    total_cap: u64,
+    depot_active: bool,
+    aria2_active: bool,
+) -> (u64, u64) {
+    if total_cap == 0 {
+        return (0, 0);
+    }
+    if depot_active && aria2_active {
+        let depot = (total_cap / 2).max(1);
+        let aria2 = total_cap.saturating_sub(depot).max(1);
+        (depot, aria2)
+    } else {
+        (total_cap, total_cap)
     }
 }
 

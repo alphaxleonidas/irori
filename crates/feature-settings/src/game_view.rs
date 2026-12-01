@@ -9,7 +9,6 @@ use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::scroll::ScrollableElement as _;
-use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, Sizable as _, WindowExt as _, h_flex, v_flex,
 };
@@ -21,20 +20,20 @@ use gpui_kit::{
 };
 use irori_core::{GameId, InstallPlatform, OpContext, Runner};
 use irori_runtime::{DxTool, Target};
-use irori_ui::components::{EmptyState, PageHeader};
+use irori_ui::components::{CapsuleTab, CapsuleTabs, EmptyState, PageHeader};
 use irori_ui::hooks::CloseFn;
 use irori_ui::i18n::{t, t_args};
 use irori_ui::{Route, backend, models};
 
 use crate::form::{FormTarget, SettingsForm, info_alert};
 use crate::graphics_mods::GraphicsModsChanged;
-use crate::i18n::LanguageStamp;
-use crate::logs::LogViewer;
+use crate::i18n::{LanguageStamp, english};
+use crate::logs::{LogViewer, LogViewerOptions};
 use crate::registry::FieldSection;
 use crate::renodx::RenodxPanel;
 use crate::reshade::ReshadePanel;
 use crate::steam_compat::SteamCompatPanel;
-use crate::widgets::{RowState, field_row, muted, nav_button};
+use crate::widgets::{RowState, field_row, group_heading, muted, nav_button};
 use crate::winetricks::WinetricksPanel;
 
 /// Sections of a game's settings page.
@@ -96,9 +95,8 @@ impl GameSection {
         })
     }
 
-    /// Name of the section in the interface language.
-    pub fn label(self) -> SharedString {
-        t(match self {
+    fn label_key(self) -> &'static str {
+        match self {
             GameSection::Changed => "settings.game.section.changed",
             GameSection::Wine => "settings.game.section.wine",
             GameSection::Performance => "settings.game.section.performance",
@@ -108,7 +106,24 @@ impl GameSection {
             GameSection::CloudSaves => "settings.game.section.saves",
             GameSection::Tools => "settings.game.section.tools",
             GameSection::Log => "settings.game.section.log",
-        })
+        }
+    }
+
+    /// Name of the section in the interface language.
+    pub fn label(self) -> SharedString {
+        t(self.label_key())
+    }
+
+    fn search_keywords(self, steam_compat: bool) -> &'static str {
+        match self {
+            GameSection::Changed => "changed overrides modified custom reset default",
+            GameSection::Wine if steam_compat => "steam play proton compatibility tool runtime",
+            GameSection::Tools => {
+                "tools prefix winecfg winetricks run exe kill dxvk vkd3d reshade renodx hdr"
+            }
+            GameSection::Log => "log logs output launcher debug crash",
+            _ => "",
+        }
     }
 
     fn icon(self) -> IconName {
@@ -207,7 +222,19 @@ impl GameSettingsView {
                 .map(|g| g.title.clone())
                 .unwrap_or_else(|| id.app_name.to_string())
         );
-        let log = cx.new(|cx| LogViewer::new(log_path, log_name, window, cx));
+        let log = cx.new(|cx| {
+            LogViewer::new(
+                log_path,
+                Some(log_name.into()),
+                LogViewerOptions {
+                    compact: false,
+                    show_action_bar: true,
+                    game_id: Some(id.clone()),
+                },
+                window,
+                cx,
+            )
+        });
         let winetricks = {
             let id = id.clone();
             cx.new(|cx| WinetricksPanel::new(id, window, cx))
@@ -266,20 +293,24 @@ impl GameSettingsView {
                 cx.new(|cx| SteamCompatPanel::new(id, steam, window, cx))
             });
         let library = models(cx).library.clone();
-        let observe = cx.observe(&library, |_, _, cx| cx.notify());
-        let initial_perf_tab = if section.as_ref() == "replay"
-            && crate::layout::supported_game_performance_tabs()
-                .iter()
-                .any(|t| t.id == "replay")
-        {
-            "replay"
-        } else {
-            "performance"
-        };
+        let observe = cx.observe_in(&library, window, |this, _, window, cx| {
+            if this.section == GameSection::Performance {
+                let resolved = this.resolve_performance_tab(None, cx);
+                if resolved != this.performance_tab {
+                    this.performance_tab = resolved;
+                    if resolved == "optiscaler" {
+                        this.activate_optiscaler(window, cx);
+                    }
+                    this.apply_filter(window, cx);
+                    return;
+                }
+            }
+            cx.notify();
+        });
         let mut this = Self {
             id,
             section: GameSection::Wine,
-            performance_tab: initial_perf_tab,
+            performance_tab: "performance",
             search,
             query: String::new(),
             form,
@@ -293,6 +324,10 @@ impl GameSettingsView {
             on_close: None,
             _subscriptions: [sub, observe].into_iter().chain(mods_changed).collect(),
         };
+        let requested_perf_tab =
+            matches!(section.as_ref(), "performance" | "optiscaler" | "replay")
+                .then_some(section.as_ref());
+        this.performance_tab = this.resolve_performance_tab(requested_perf_tab, cx);
         let initial = GameSection::from_id(&section).unwrap_or_else(|| this.default_section(cx));
         this.open(initial, window, cx);
         this
@@ -324,17 +359,39 @@ impl GameSettingsView {
 
     /// Show a section (route id) without recreating the view.
     pub fn set_section(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        if id == "replay"
-            && crate::layout::supported_game_performance_tabs()
-                .iter()
-                .any(|t| t.id == "replay")
-        {
-            self.performance_tab = "replay";
-        } else if id == "optiscaler" || id == "performance" {
-            self.performance_tab = "performance";
+        if matches!(id, "performance" | "optiscaler" | "replay") {
+            self.performance_tab = self.resolve_performance_tab(Some(id), cx);
         }
         let section = GameSection::from_id(id).unwrap_or_else(|| self.default_section(cx));
         self.open(section, window, cx);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn performance_tab(&self) -> &'static str {
+        self.performance_tab
+    }
+
+    fn performance_tabs(&self, cx: &Context<Self>) -> Vec<crate::layout::SubTab> {
+        let supports_optiscaler = backend(cx)
+            .game(&self.id)
+            .is_some_and(|g| irori_services::supports_reshade(&g));
+        crate::layout::game_performance_tabs_for(
+            self.id.runner == Runner::Steam,
+            supports_optiscaler,
+        )
+    }
+
+    fn resolve_performance_tab(&self, requested: Option<&str>, cx: &Context<Self>) -> &'static str {
+        let tabs = self.performance_tabs(cx);
+        if let Some(req) = requested
+            && let Some(tab) = tabs.iter().find(|t| t.id == req)
+        {
+            return tab.id;
+        }
+        if let Some(tab) = tabs.iter().find(|t| t.id == self.performance_tab) {
+            return tab.id;
+        }
+        tabs.first().map(|t| t.id).unwrap_or("performance")
     }
 
     fn set_performance_tab(
@@ -348,10 +405,33 @@ impl GameSettingsView {
         }
         self.performance_tab = tab;
         if self.section == GameSection::Performance {
-            if tab == "performance" {
+            if tab == "optiscaler" {
                 self.activate_optiscaler(window, cx);
             }
             self.apply_filter(window, cx);
+        }
+    }
+
+    fn step_performance_tab(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.query.trim().is_empty() || self.section != GameSection::Performance {
+            return;
+        }
+        let tabs = self.performance_tabs(cx);
+        if tabs.len() <= 1 {
+            return;
+        }
+        let idx = tabs
+            .iter()
+            .position(|tab| tab.id == self.performance_tab)
+            .unwrap_or(0);
+        let len = tabs.len();
+        let next = if delta >= 0 {
+            (idx + 1) % len
+        } else {
+            (idx + len - 1) % len
+        };
+        if let Some(tab) = tabs.get(next) {
+            self.set_performance_tab(tab.id, window, cx);
         }
     }
 
@@ -362,7 +442,7 @@ impl GameSettingsView {
     }
 
     fn render_performance_tabs(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let tabs = crate::layout::supported_game_performance_tabs();
+        let tabs = self.performance_tabs(cx);
         if tabs.len() <= 1 {
             return None;
         }
@@ -375,11 +455,12 @@ impl GameSettingsView {
             div()
                 .pb_2()
                 .child(
-                    TabBar::new("game-performance-tabs")
-                        .underline()
-                        .large()
+                    CapsuleTabs::new("game-performance-tabs")
                         .selected_index(selected)
-                        .children(tabs.iter().map(|tab| Tab::new().label(t(tab.label_key))))
+                        .children(
+                            tabs.iter()
+                                .map(|tab| CapsuleTab::new(t(tab.label_key)).icon(tab.icon)),
+                        )
                         .on_click(cx.listener(move |this, ix: &usize, window, cx| {
                             if let Some(&tab_id) = tab_ids.get(*ix) {
                                 this.set_performance_tab(tab_id, window, cx);
@@ -435,6 +516,43 @@ impl GameSettingsView {
         }
     }
 
+    fn english_label_of(&self, section: GameSection) -> &'static str {
+        if section == GameSection::Wine && self.steam_compat.is_some() {
+            english("settings.steam_compat.heading")
+        } else {
+            english(section.label_key())
+        }
+    }
+
+    fn matching_pages(&self, cx: &Context<Self>) -> Vec<GameSection> {
+        let q = irori_services::search::fold(&self.query);
+        if q.is_empty() {
+            return Vec::new();
+        }
+        let steam_compat = self.steam_compat.is_some();
+        self.sections(cx)
+            .into_iter()
+            .filter(|&s| {
+                let keywords = s.search_keywords(steam_compat);
+                if keywords.is_empty() {
+                    return false;
+                }
+                let hay = irori_services::search::fold(&format!(
+                    "{} {} {}",
+                    self.label_of(s),
+                    self.english_label_of(s),
+                    keywords
+                ));
+                q.split(' ').all(|tok| hay.contains(tok))
+            })
+            .collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn search_input(&self) -> Entity<InputState> {
+        self.search.clone()
+    }
+
     fn default_section(&self, cx: &Context<Self>) -> GameSection {
         if self.id.runner == Runner::Steam {
             // The first section after "Changed".
@@ -476,8 +594,11 @@ impl GameSettingsView {
             self.reshade.update(cx, |r, cx| r.activate(window, cx));
             self.renodx.update(cx, |r, cx| r.activate(window, cx));
         }
-        if section == GameSection::Performance && self.performance_tab == "performance" {
-            self.activate_optiscaler(window, cx);
+        if section == GameSection::Performance {
+            self.performance_tab = self.resolve_performance_tab(None, cx);
+            if self.performance_tab == "optiscaler" {
+                self.activate_optiscaler(window, cx);
+            }
         }
         self.apply_filter(window, cx);
     }
@@ -909,23 +1030,52 @@ impl Render for GameSettingsView {
             let performance_tabs = (!searching && self.section == GameSection::Performance)
                 .then(|| self.render_performance_tabs(cx))
                 .flatten();
-            let body: AnyElement = if let Some(panel) = steam_compat {
-                panel.into_any_element()
-            } else if !searching && self.section == GameSection::Tools {
-                self.render_tools(cx)
-            } else if !searching && self.section == GameSection::Changed && overridden == 0 {
-                EmptyState::new(IconName::CircleCheck, t("settings.game.changed.none_title"))
-                    .description(t("settings.game.changed.none"))
-                    .into_any_element()
-            } else if searching && self.form.read(cx).visible_count() == 0 {
-                EmptyState::new(
-                    IconName::Search,
-                    t_args("settings.common.no_match", &[("query", self.query.trim())]),
-                )
-                .into_any_element()
+            let pages = if searching {
+                self.matching_pages(cx)
             } else {
-                self.form.clone().into_any_element()
+                Vec::new()
             };
+            let body: AnyElement =
+                if let Some(panel) = steam_compat {
+                    panel.into_any_element()
+                } else if !searching && self.section == GameSection::Tools {
+                    self.render_tools(cx)
+                } else if !searching && self.section == GameSection::Changed && overridden == 0 {
+                    EmptyState::new(IconName::CircleCheck, t("settings.game.changed.none_title"))
+                        .description(t("settings.game.changed.none"))
+                        .into_any_element()
+                } else if searching && pages.is_empty() && self.form.read(cx).visible_count() == 0 {
+                    EmptyState::new(
+                        IconName::Search,
+                        t_args("settings.common.no_match", &[("query", self.query.trim())]),
+                    )
+                    .into_any_element()
+                } else if searching && !pages.is_empty() {
+                    v_flex()
+                        .w_full()
+                        .child(group_heading(t("settings.search.pages"), cx))
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .flex_wrap()
+                                .children(pages.into_iter().map(|s| {
+                                    Button::new(ElementId::Name(
+                                        format!("search-game-page-{}", s.id()).into(),
+                                    ))
+                                    .debug_selector(move || format!("search-game-page-{}", s.id()))
+                                    .outline()
+                                    .icon(s.icon())
+                                    .label(self.label_of(s))
+                                    .on_click(cx.listener(
+                                        move |this, _, window, cx| this.open(s, window, cx),
+                                    ))
+                                })),
+                        )
+                        .child(self.form.clone())
+                        .into_any_element()
+                } else {
+                    self.form.clone().into_any_element()
+                };
             v_flex()
                 .flex_1()
                 .min_w_0()
@@ -975,6 +1125,16 @@ impl Render for GameSettingsView {
             .id("game-settings")
             .size_full()
             .items_stretch()
+            .on_action(
+                cx.listener(|this, _: &irori_ui::focus_zones::PrevTab, window, cx| {
+                    this.step_performance_tab(-1, window, cx);
+                }),
+            )
+            .on_action(
+                cx.listener(|this, _: &irori_ui::focus_zones::NextTab, window, cx| {
+                    this.step_performance_tab(1, window, cx);
+                }),
+            )
             .when(irori_ui::glass::solid_pages(cx), |this| {
                 this.bg(cx.theme().background)
             })

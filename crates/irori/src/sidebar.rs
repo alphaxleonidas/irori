@@ -1,6 +1,6 @@
-//! The sidebar: Irori's mark, the main destinations, the saved library
-//! views and pinned categories, recently played games, the management pages
-//! and the way into Big Picture.
+//! The sidebar: the main destinations, the saved library views and pinned
+//! categories, recently played games, the management pages and the way into
+//! Big Picture.
 
 use std::sync::Arc;
 
@@ -26,8 +26,8 @@ use irori_ui::style::{KeyboardFocusable as _, SidebarPalette, caption};
 /// Windows narrower than this (in rem; 1088 px at the default text size)
 /// collapse the sidebar so the page keeps room for its content.
 pub(crate) const NARROW_WINDOW_REM: f32 = 68.;
-/// Width of the expanded and collapsed sidebar.
-pub(crate) const WIDTH_REM: f32 = 15.;
+/// Width of the expanded and collapsed sidebar (247.5 px at the 18 px desktop base).
+pub(crate) const WIDTH_REM: f32 = 13.75;
 pub(crate) const COLLAPSED_REM: f32 = 4.25;
 /// How many recently played games are listed.
 const RECENT_GAMES: usize = 5;
@@ -70,8 +70,8 @@ pub(crate) fn nav_item(item: NavItem, collapsed: bool, cx: &App) -> AnyElement {
         .keyboard_focusable(cx)
         .relative()
         .h(rems(2.5))
-        .px_3()
-        .gap_3()
+        .px_2p5()
+        .gap_2p5()
         .rounded(theme.radius)
         .text_color(fg)
         .when(collapsed, |d| d.justify_center().px_0())
@@ -170,7 +170,7 @@ impl Render for RecentGames {
                     .keyboard_focusable(cx)
                     .h(rems(2.75))
                     .px_2()
-                    .gap_3()
+                    .gap_2p5()
                     .rounded(radius)
                     .cursor_pointer()
                     .text_sm()
@@ -315,8 +315,8 @@ impl Render for SavedViewsNav {
                     .debug_selector(move || selector.clone())
                     .keyboard_focusable(cx)
                     .h(rems(2.25))
-                    .px_3()
-                    .gap_3()
+                    .px_2p5()
+                    .gap_2p5()
                     .rounded(radius)
                     .cursor_pointer()
                     .text_sm()
@@ -350,7 +350,7 @@ impl Render for SavedViewsNav {
     }
 }
 
-/// The way into Big Picture: a quiet button with the controller glyph.
+/// The way into Big Picture: a full-width button with the controller glyph.
 pub(crate) fn big_picture_button(collapsed: bool, cx: &App) -> AnyElement {
     let theme = cx.theme();
     let palette = SidebarPalette::new(cx);
@@ -358,12 +358,15 @@ pub(crate) fn big_picture_button(collapsed: bool, cx: &App) -> AnyElement {
     let tooltip = t("shell.nav.big_picture_tooltip");
     h_flex()
         .id("big-picture")
+        .debug_selector(|| "big-picture".into())
         .keyboard_focusable(cx)
+        .w_full()
         .flex_1()
         .min_w_0()
         .h(rems(2.5))
-        .px_3()
-        .gap_3()
+        .px_2p5()
+        .gap_2()
+        .justify_center()
         .rounded(theme.radius)
         .border_1()
         .border_color(theme.sidebar_border)
@@ -372,8 +375,12 @@ pub(crate) fn big_picture_button(collapsed: bool, cx: &App) -> AnyElement {
         .font_semibold()
         .cursor_pointer()
         .hover(move |s| s.border_color(hover_border))
-        .when(collapsed, |d| d.justify_center().px_0())
-        .child(Icon::new(IconName::Gamepad2).small())
+        .when(collapsed, |d| d.px_0())
+        .child(
+            Icon::new(IconName::Gamepad2)
+                .small()
+                .text_color(palette.selected_icon),
+        )
         .when(!collapsed, |d| {
             d.child(div().min_w_0().truncate().child(t("shell.nav.big_picture")))
         })

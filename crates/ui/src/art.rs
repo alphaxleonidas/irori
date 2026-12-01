@@ -448,6 +448,19 @@ impl ArtStore {
             cx.notify();
         }
     }
+
+    /// Drop every cached entry in memory after the on-disk art cache is
+    /// cleared in Storage so subsequent renders re-download and cut art fresh.
+    pub fn clear_memory_cache(&mut self, cx: &mut Context<Self>) {
+        self.ready.clear();
+        self.failed.clear();
+        self.stood_in.clear();
+        self.arrived.clear();
+        self.ambient.clear();
+        self.aspects.clear();
+        self.shown.clear();
+        cx.notify();
+    }
 }
 
 /// Height over width of a `width` × `height` picture; `None` for an empty
@@ -823,6 +836,21 @@ mod tests {
         let jpg = dir.join("out.jpg");
         resize(&src, 200, false, &jpg).unwrap();
         assert!(!image::open(&jpg).unwrap().color().has_alpha());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn resizes_gif_thumbnails() {
+        let dir = std::env::temp_dir().join(format!("irori-art-gif-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("sample.gif");
+        image::RgbaImage::from_pixel(320, 160, image::Rgba([20, 180, 90, 255]))
+            .save_with_format(&src, image::ImageFormat::Gif)
+            .unwrap();
+        let out = dir.join("thumb.jpg");
+        resize(&src, 160, false, &out).unwrap();
+        let img = image::open(&out).unwrap();
+        assert_eq!((img.width(), img.height()), (160, 80));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

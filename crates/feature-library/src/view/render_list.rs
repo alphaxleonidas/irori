@@ -221,6 +221,7 @@ impl LibraryView {
                 .child(t(key))
         };
         h_flex()
+            .debug_selector(|| "library-list-header".into())
             .w_full()
             .h(rems(2.25))
             .px(rems(grid::EDGE_REM))
@@ -286,8 +287,12 @@ impl LibraryView {
         };
         let selecting = self.selection.is_active();
         let picked = self.selection.contains(&id);
-        let keyboard =
-            self.focused.as_ref() == Some(&id) && self.grid_focus.contains_focused(window, cx);
+        let keyboard = self.focused.as_ref() == Some(&id)
+            && self.grid_focus.contains_focused(window, cx)
+            && !self
+                .nav_focus
+                .band(super::gamepad_nav::Band::TopRow)
+                .contains_focused(window, cx);
         let active =
             keyboard || self.hovered.as_ref() == Some(&id) || self.menu_open.as_ref() == Some(&id);
         let queue_place = models(cx).downloads.read(cx).queue.queue_place(&id);

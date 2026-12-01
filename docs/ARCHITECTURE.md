@@ -18,11 +18,12 @@ Directory names and Cargo package names differ; always pass the package name to 
 | `crates/gog` | `irori-gog-api` | GOG protocol (port of gogdl): auth, content system, depots, Linux installers, saves |
 | `crates/amazon` | `irori-amazon-api` | Amazon Games protocol (port of nile): device sign-in, library, signed manifests |
 | `crates/itch` | `irori-itch-api` | itch.io public API: API-key login, owned keys, uploads, download links |
-| `crates/steam` | `irori-steam-api` | Steam Web API: login (QR, password, Steam Guard, tokens), owned and Family games, store art/pages, achievements, friends |
+| `crates/steam` | `irori-steam-api` | Steam Web API: web session cookie refresh (`/jwt/refresh`) and personal API key auth, owned and Family games, store art/pages, achievements, friends |
 | `crates/retroachievements` | `irori-retroachievements-api` | RetroAchievements Web API, emulator token login, rcheevos-compatible ROM hashes |
 | `crates/xbox` | `irori-xbox-api` | Xbox network: Microsoft OAuth PKCE, Xbox Live user and XSTS tokens, title history, playtime, achievements, friends |
 | `crates/msstore` | `irori-msstore-api` | Microsoft Store and Xbox Live protocol (port of Xodus): device registration, RST2 with XML-DSig, CLEP/SPLicense, SISU/XSTS, display catalog, package plans, content licenses, offline leases, Game Pass, offline PC |
 | `crates/msixvc` | `irori-msixvc` | MSIXVC packages (port of Xodus): XVD and NTFS volume, AES-XTS, hash tree, streaming downloads with resume checkpoints |
+| `crates/recomp` | `irori-recomp-api` | PC recompilations catalog protocol: tolerant `pc-catalog.json` schema, competing-port title grouping, declarative `recomplauncher.json` manifest parser, and release asset matcher (`#![forbid(unsafe_code)]`, zero `irori-core` dep) |
 | `crates/gog-galaxy` | `irori-gog-galaxy` | Hosts comet (Galaxy achievements, stats, leaderboards) on `127.0.0.1:9977` for games Irori started |
 | `crates/comet` | `comet` | Vendored fork of comet (Apache-2.0); `README.md` lists changes from upstream |
 | `crates/store-epic` | `irori-epic` | Epic `Store` (`Runner::Legendary`) |
@@ -36,6 +37,7 @@ Directory names and Cargo package names differ; always pass the package name to 
 | `crates/launchers` | `irori-launchers-data` | Local data readers for Battle.net (`product.db`), Ubisoft cache/registry, EA manifests, Rockstar registry, and Windows Xbox packages (`.GamingRoot`, `MicrosoftGame.config`, `AppxManifest.xml`, Gaming Services) |
 | `crates/store-launchers` | `irori-launchers` | Battle.net, EA app, Ubisoft Connect, Rockstar, and Windows Xbox app (`Runner::Launchers`) plus optional Xbox account, opt-in through `iroriThirdPartyLaunchers` |
 | `crates/store-emulation` | `irori-emulation` | ROM library (`Runner::Emulation`): scanned folders played via emulators |
+| `crates/store-recomp` | `irori-recomp` | PC recompilations `Store` (`Runner::Recomp`): lazy disk-cached catalog, GitHub release downloads with SHA-256 verification, safe multi-format unpacking, BYOD ROM linking, and save-preserving uninstall |
 | `crates/mods` | `irori-mods` | Per-game mod manager: storage, load order, overlay or link deployment/undeployment, conflicts, archives, FOMOD, Thunderstore, Nexus Mods |
 | `crates/reshade` | `irori-reshade` | Per-game graphics mods: PE header reader, API detection, ReShade `Compatibility.ini`, ReShade/RenoDX/OptiScaler downloads and journaled installs |
 | `crates/extras` | `irori-extras` | Shortcuts, PCGamingWiki/HLTB/ProtonDB/anticheat metadata, known fixes, SteamGridDB, IGDB, VNDB, LaunchBox, deals, Heroic/Lutris/Bottles/Faugus/Playnite import planners |
@@ -68,11 +70,11 @@ irori-core                        (zero internal deps)
   |- irori-reshade   (core, runtime; no store or UI knowledge)
   |- protocol crates: irori-epic-api, irori-gog-api, irori-amazon-api, irori-itch-api,
   |                   irori-steam-api, irori-retroachievements-api, irori-xbox-api,
-  |                   irori-msstore-api, irori-msixvc
+  |                   irori-msstore-api, irori-msixvc, irori-recomp-api
   |                   (never depend directly on irori-core; epic/gog/amazon use depot, gog uses secrets)
   |- store crates:    irori-epic, irori-gog, irori-amazon, irori-zoom, irori-itch,
   |                   irori-steam, irori-sideload, irori-xbox, irori-emulation,
-  |                   irori-launchers
+  |                   irori-launchers, irori-recomp
   `- irori-services   (core, secrets, depot, runtime, extras, engines, scripts, mods, reshade,
                        irori-steam-api for public achievement schemas; drives stores via DynStore)
 irori-ui          (services, core, runtime, engines)
@@ -109,7 +111,7 @@ Read `crates/core/src/{store,events,paths,settings,process,launch}.rs` before mo
 - `LoginFlow`: `Browser { url, capture, instructions }` (`capture` regex group 1 extracts the token for both sign-in window and clipboard fallback), `InApp` (Steam), `MicrosoftAccount` (Xbox CloudExperienceHost mode), or `None`.
 - `OpContext` bundles a progress sink, `CancellationToken`, step reporter, optional log file, and effective settings (`OpContext::detached()` for no-op calls).
 - Typed cross-boundary errors propagated via `anyhow`: `SessionExpired` (400/401 from token service, never transient network errors) and `SaveConflict` (both local and cloud saves modified; prompts `irori_ui::save_conflict`).
-- `Runner` serialized IDs preserve Heroic naming (`legendary`, `gog`, `nile`, plus `zoom`, `itch`, `xbox`, `steam`, `sideload`, `emulation`, `launchers`; `from_id` also accepts `epic` and `amazon`). `Runner::manages_installs()` is false for Steam and Launchers; `Runner::has_optional_account()` marks Steam's optional login.
+- `Runner` serialized IDs preserve Heroic naming (`legendary`, `gog`, `nile`, plus `zoom`, `itch`, `xbox`, `steam`, `sideload`, `emulation`, `launchers`, `recomp`; `from_id` also accepts `epic`, `amazon`, and `recomps`). `Runner::manages_installs()` is false for Steam and Launchers; `Runner::has_optional_account()` marks Steam's optional login.
 - `LaunchPlan::watch` (`Arc<dyn GameWatch>`) tracks games owned by external clients (Steam, third-party launchers, Windows Xbox apps).
 - `GameId { runner, app_name: Arc<str> }` produces `key() == "runner:app"` used across all user-data maps.
 
@@ -209,7 +211,7 @@ Key environment variables: `IRORI_HOME` (relocate config/data/cache), `IRORI_LOG
 
 ### Steam (`irori-steam-api`, `irori-steam`)
 
-- Local mode scans `steamapps` across native, Flatpak, and Snap Steam installs with `notify`. Optional account mode adds owned/Family games via `IAuthenticationService` mobile-app refresh tokens (only mobile tokens renew via `GenerateAccessTokenForApp`; Steam client tokens fail with `AccessDenied`).
+- Local mode scans `steamapps` across native, Flatpak, and Snap Steam installs with `notify`. Optional account mode adds owned/Family games via Valve's official web sign-in (`store.steampowered.com/login/` in `irori-sign-in`, renewed via `/jwt/refresh`) or a personal Steam Web API key (`steamcommunity.com/dev/apikey`, no login session). Legacy `IAuthenticationService` sessions are kept read-only until the user reconnects cleanly.
 - Opt-in client library reader (`client_library/`) uses `.cef-enable-remote-debugging` on loopback only with a strictly read-only expression (`collectionStore.allGamesCollection.allApps`, guarded by unit test), removing only marker files Irori created and never restarting Steam in Game Mode.
 - Hidden games read `cloud-storage-namespace-1.json` (`user-collections.hidden`) and apply once (`store_hidden_imported`).
 - Launches use `process::open_detached` with Windows argument quoting (`split_program_args`) for Windows/Proton titles; `SteamGameWatch` narrows to direct game-folder PIDs and waits on `pidfd` on Linux.

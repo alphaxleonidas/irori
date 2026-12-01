@@ -1,3 +1,5 @@
+use std::path::PathBuf;
+
 use serde_json::{Map, Value};
 
 use crate::Runner;
@@ -170,6 +172,7 @@ fn stores_can_install_in_folders_of_their_own() {
         "~/Games/Irori/Epic Games"
     );
     assert_eq!(app.install_folder(Runner::Itch), "~/Games/Irori/itch.io");
+    assert_eq!(app.install_folder(Runner::Recomp), "~/Games/Irori/Recomp");
     // Games Irori doesn't download keep the folder itself.
     assert_eq!(app.install_folder(Runner::Sideload), "~/Games/Irori/");
     assert_eq!(app.install_folder(Runner::Steam), "~/Games/Irori/");
@@ -265,20 +268,13 @@ fn deals_show_unless_turned_off() {
 #[test]
 fn ui_prefs_from_older_files_keep_defaults() {
     let ui: UiPrefs = serde_json::from_str(r#"{"fontSize":18}"#).unwrap();
-    assert_eq!(ui.stores, ShownStores::default());
     assert!(ui.big_picture_in_game_mode);
     assert_eq!(ui.big_picture_zoom(), 1.0);
+    // Legacy `stores` objects from v1.3.1 configs are ignored cleanly.
     let ui: UiPrefs = serde_json::from_str(
         r#"{"stores":{"epic":false},"bigPictureScale":400,"bigPictureInGameMode":false}"#,
     )
     .unwrap();
-    assert!(!ui.stores.shows(Runner::Legendary));
-    assert!(ui.stores.shows(Runner::Gog));
-    assert!(ui.stores.shows(Runner::Sideload));
-    let mut stores = ui.stores;
-    stores.set(Runner::Legendary, true);
-    stores.set(Runner::Sideload, false);
-    assert_eq!(stores, ShownStores::default());
     assert_eq!(ui.big_picture_zoom(), 2.0);
     assert!(!ui.big_picture_in_game_mode);
     let ui: UiPrefs = serde_json::from_str(
@@ -292,6 +288,18 @@ fn ui_prefs_from_older_files_keep_defaults() {
     assert!(ui.big_picture_fullscreen, "fullscreen unless turned off");
     let ui: UiPrefs = serde_json::from_str(r#"{"bigPictureFullscreen":false}"#).unwrap();
     assert!(!ui.big_picture_fullscreen);
+}
+
+#[test]
+fn steam_local_defaults_on_for_legacy_configs_and_round_trips() {
+    let legacy: AppSettings = serde_json::from_str(r#"{"iroriUi":{"stores":{"steam":false}}}"#)
+        .expect("legacy config with removed stores key still parses");
+    assert!(legacy.steam_local);
+    let off: AppSettings =
+        serde_json::from_str(r#"{"iroriSteamLocal":false}"#).expect("steam_local parses");
+    assert!(!off.steam_local);
+    let serialized = serde_json::to_string(&off).expect("serializes");
+    assert!(serialized.contains(r#""iroriSteamLocal":false"#));
 }
 
 #[test]
@@ -559,6 +567,104 @@ fn heroic_global_config_parses() {
 }
 
 #[test]
+fn web_download_prefs_default_round_trip_and_folder_fallbacks() {
+    let app: AppSettings = serde_json::from_str("{}").unwrap();
+    assert_eq!(app.web_downloads, WebDownloadPrefs::default());
+    assert_eq!(app.web_downloads.default_folder, "");
+    assert_eq!(app.web_downloads.max_concurrent, 3);
+    assert_eq!(app.web_downloads.clamped_max_concurrent(), 3);
+    assert!(app.web_downloads.auto_extract);
+    assert!(!app.web_downloads.delete_archive_after_extract);
+    assert!(app.web_downloads.auto_add_to_library);
+    assert!(!app.web_downloads.bittorrent, "BitTorrent must be opt-in");
+    assert_eq!(app.web_downloads.aria2_path, "");
+
+    let custom: AppSettings = serde_json::from_str(
+        r#"{
+            "iroriWebDownloads": {
+                "defaultFolder": "/downloads/custom",
+                "maxConcurrent": 99,
+                "autoExtract": false,
+                "deleteArchiveAfterExtract": true,
+                "autoAddToLibrary": false,
+                "bittorrent": true,
+                "aria2Path": "/usr/local/bin/aria2c"
+            }
+        }"#,
+    )
+    .unwrap();
+    assert_eq!(custom.web_downloads.default_folder, "/downloads/custom");
+    assert_eq!(custom.web_downloads.max_concurrent, 99);
+    assert_eq!(custom.web_downloads.clamped_max_concurrent(), 5);
+    assert!(!custom.web_downloads.auto_extract);
+    assert!(custom.web_downloads.delete_archive_after_extract);
+    assert!(!custom.web_downloads.auto_add_to_library);
+    assert!(custom.web_downloads.bittorrent);
+    assert_eq!(custom.web_downloads.aria2_path, "/usr/local/bin/aria2c");
+
+    let zero: WebDownloadPrefs = serde_json::from_str(r#"{"maxConcurrent": 0}"#).unwrap();
+    assert_eq!(zero.clamped_max_concurrent(), 1);
+
+    let json = serde_json::to_value(&custom).unwrap();
+    assert_eq!(
+        json["iroriWebDownloads"]["defaultFolder"],
+        "/downloads/custom"
+    );
+    assert_eq!(json["iroriWebDownloads"]["maxConcurrent"], 99);
+    assert_eq!(json["iroriWebDownloads"]["autoExtract"], false);
+    assert_eq!(json["iroriWebDownloads"]["deleteArchiveAfterExtract"], true);
+    assert_eq!(json["iroriWebDownloads"]["autoAddToLibrary"], false);
+    assert_eq!(json["iroriWebDownloads"]["bittorrent"], true);
+    assert_eq!(
+        json["iroriWebDownloads"]["aria2Path"],
+        "/usr/local/bin/aria2c"
+    );
+    let back: AppSettings = serde_json::from_value(json).unwrap();
+    assert_eq!(back.web_downloads, custom.web_downloads);
+
+    // Default folder resolution precedence:
+    // configured -> portable/Downloads -> os_downloads/Irori -> home/Downloads/Irori -> default_install_path.
+    assert_eq!(
+        resolve_web_download_folder_with(
+            "/explicit",
+            Some(PathBuf::from("/portable")),
+            Some(PathBuf::from("/os-dl")),
+            Some(PathBuf::from("/home/u")),
+            "/games",
+        ),
+        PathBuf::from("/explicit")
+    );
+    assert_eq!(
+        resolve_web_download_folder_with(
+            "",
+            Some(PathBuf::from("/portable")),
+            Some(PathBuf::from("/os-dl")),
+            Some(PathBuf::from("/home/u")),
+            "/games",
+        ),
+        PathBuf::from("/portable/Downloads")
+    );
+    assert_eq!(
+        resolve_web_download_folder_with(
+            "",
+            None,
+            Some(PathBuf::from("/os-dl")),
+            Some(PathBuf::from("/home/u")),
+            "/games",
+        ),
+        PathBuf::from("/os-dl/Irori")
+    );
+    assert_eq!(
+        resolve_web_download_folder_with("", None, None, Some(PathBuf::from("/home/u")), "/games",),
+        PathBuf::from("/home/u/Downloads/Irori")
+    );
+    assert_eq!(
+        resolve_web_download_folder_with("", None, None, None, "/games"),
+        PathBuf::from("/games")
+    );
+}
+
+#[test]
 fn list_columns_defaults_and_round_trip() {
     let cols = ListColumns::default();
     assert!(cols.store);
@@ -610,18 +716,14 @@ fn list_row_size_defaults_round_trips_and_falls_back_on_unknown() {
 }
 
 #[test]
-fn greeting_and_hover_caption_defaults_and_round_trip() {
+fn hover_caption_defaults_and_round_trip() {
     let ui: UiPrefs = serde_json::from_str("{}").unwrap();
-    assert!(ui.library_greeting);
-    assert_eq!(ui.greeting_name, None);
     assert_eq!(ui.library_focus_cover_caption, None);
     assert_eq!(ui.focus_cover_caption(), CoverCaption::Full);
 
     let custom = UiPrefs {
         cover_caption: CoverCaption::Hover,
         library_focus_cover_caption: Some(CoverCaption::Title),
-        library_greeting: false,
-        greeting_name: Some("Alex".into()),
         ..UiPrefs::default()
     };
     assert_eq!(custom.focus_cover_caption(), CoverCaption::Title);
@@ -631,11 +733,58 @@ fn greeting_and_hover_caption_defaults_and_round_trip() {
         value["libraryFocusCoverCaption"],
         Value::String("title".into())
     );
-    assert_eq!(value["libraryGreeting"], Value::Bool(false));
-    assert_eq!(value["greetingName"], Value::String("Alex".into()));
     let back: UiPrefs = serde_json::from_value(value).unwrap();
     assert_eq!(back.cover_caption, CoverCaption::Hover);
     assert_eq!(back.library_focus_cover_caption, Some(CoverCaption::Title));
-    assert!(!back.library_greeting);
-    assert_eq!(back.greeting_name.as_deref(), Some("Alex"));
+}
+
+#[test]
+fn generic_tray_icon_defaults_off_and_round_trips() {
+    let app: AppSettings = serde_json::from_str("{}").unwrap();
+    assert!(!app.generic_tray_icon);
+    let app: AppSettings = serde_json::from_str(r#"{"iroriGenericTrayIcon":true}"#).unwrap();
+    assert!(app.generic_tray_icon);
+    let json = serde_json::to_value(&app).unwrap();
+    assert_eq!(json["iroriGenericTrayIcon"], Value::Bool(true));
+}
+
+#[test]
+fn recomp_store_prefs_defaults_and_round_trip() {
+    let ui: UiPrefs = serde_json::from_str("{}").unwrap();
+    assert_eq!(ui.recomps, RecompStorePrefs::default());
+    assert_eq!(ui.recomps.layout, RecompLayout::Grid);
+    assert_eq!(ui.recomps.sort, RecompSortPref::Popular);
+    assert!(!ui.recomps.native_only);
+    assert!(!ui.recomps.hide_installed);
+    assert!(!ui.recomps.consoles_only);
+    assert!(!ui.recomps.steam_deck_only);
+
+    let custom = UiPrefs {
+        recomps: RecompStorePrefs {
+            layout: RecompLayout::Wide,
+            sort: RecompSortPref::Downloads,
+            native_only: true,
+            hide_installed: true,
+            consoles_only: true,
+            steam_deck_only: true,
+        },
+        ..UiPrefs::default()
+    };
+    let value = serde_json::to_value(&custom).unwrap();
+    assert_eq!(value["recomps"]["layout"], Value::String("wide".into()));
+    assert_eq!(value["recomps"]["sort"], Value::String("downloads".into()));
+    assert_eq!(value["recomps"]["nativeOnly"], Value::Bool(true));
+    assert_eq!(value["recomps"]["hideInstalled"], Value::Bool(true));
+    assert_eq!(value["recomps"]["consolesOnly"], Value::Bool(true));
+    assert_eq!(value["recomps"]["steamDeckOnly"], Value::Bool(true));
+    let back: UiPrefs = serde_json::from_value(value).unwrap();
+    assert_eq!(back.recomps, custom.recomps);
+
+    let unknown: UiPrefs = serde_json::from_str(
+        r#"{"recomps":{"layout":"carousel","sort":"magic","consolesOnly":true}}"#,
+    )
+    .unwrap();
+    assert_eq!(unknown.recomps.layout, RecompLayout::Grid);
+    assert_eq!(unknown.recomps.sort, RecompSortPref::Popular);
+    assert!(unknown.recomps.consoles_only);
 }

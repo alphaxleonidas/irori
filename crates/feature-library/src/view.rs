@@ -5,6 +5,7 @@ mod bulk;
 pub(crate) mod details;
 mod empty;
 mod frame;
+mod gamepad_nav;
 mod look;
 mod menus;
 mod panel;
@@ -22,22 +23,20 @@ use std::time::Instant;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
-use gpui_kit::component::popover::Popover;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::slider::{SliderEvent, SliderState, SliderValue};
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{
-    ActiveTheme as _, Icon, Selectable, Sizable as _, StyledExt as _, VirtualListScrollHandle,
-    h_flex, v_flex, v_virtual_list,
+    ActiveTheme as _, Icon, Sizable as _, StyledExt as _, VirtualListScrollHandle, h_flex, v_flex,
+    v_virtual_list,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, AppContext as _, Context, Entity, EventEmitter, ExternalPaths, FocusHandle,
-    Focusable, Hsla, InteractiveElement as _, IntoElement, KeyDownEvent, Keystroke,
-    ParentElement as _, Pixels, Render, RenderOnce, SharedString, Size, Styled as _, Subscription,
-    Window, canvas, div, px, rems,
+    Focusable, InteractiveElement as _, IntoElement, KeyDownEvent, Keystroke, ParentElement as _,
+    Pixels, Render, SharedString, Size, Styled as _, Subscription, Window, canvas, div, px, rems,
 };
 use irori_core::settings::{
     CoverShape, Density, FocusCoverSize, LibraryBackground, LibraryLayout, ListRowSize, UiPrefs,
@@ -78,6 +77,7 @@ const IMAGE_CACHE_CAPACITY: usize = 96;
 pub struct LibraryView {
     focus_handle: FocusHandle,
     grid_focus: FocusHandle,
+    nav_focus: gamepad_nav::LibraryNavFocus,
     search: Entity<InputState>,
     filters: Entity<FilterModel>,
     filters_panel: Entity<FiltersPanel>,
@@ -86,8 +86,6 @@ pub struct LibraryView {
     pub(super) sort_open: bool,
     pub(super) sort_more_open: Option<bool>,
     pub(super) tabs_manager_open: bool,
-    pub(super) greeting_open: bool,
-    greeting_input: Option<(Entity<InputState>, Subscription)>,
     tile_slider: Entity<SliderState>,
     scroll: VirtualListScrollHandle,
     images: Entity<LruImageCache>,
@@ -169,6 +167,7 @@ pub struct LibraryView {
     /// offer the one shortcut command that applies.
     shortcuts: HashMap<GameId, (bool, Instant)>,
     shortcut_checks: HashSet<GameId>,
+    language: irori_ui::i18n::LanguageStamp,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -231,6 +230,8 @@ impl LibraryView {
                 .default_value(tile_rem)
         });
 
+        let grid_focus = cx.focus_handle().tab_stop(true);
+        let nav_focus = gamepad_nav::LibraryNavFocus::new(cx);
         let subscriptions = vec![
             cx.observe(&m.library, |this: &mut Self, library, cx| {
                 // A smart category deleted here or on another computer
@@ -332,17 +333,16 @@ impl LibraryView {
 
         Self {
             focus_handle: cx.focus_handle(),
-            grid_focus: cx.focus_handle().tab_stop(true),
+            grid_focus,
+            nav_focus,
             search,
             filters,
             filters_panel,
             filters_open: false,
-            look_open: false,
+            look_open: crate::take_pending_open_look(cx),
             sort_open: false,
             sort_more_open: None,
             tabs_manager_open: false,
-            greeting_open: false,
-            greeting_input: None,
             tile_slider,
             scroll: VirtualListScrollHandle::new(),
             images: LruImageCache::new(IMAGE_CACHE_CAPACITY, cx),
@@ -386,6 +386,7 @@ impl LibraryView {
             compat_was_offline: false,
             shortcuts: HashMap::new(),
             shortcut_checks: HashSet::new(),
+            language: irori_ui::i18n::LanguageStamp::new(),
             _subscriptions: subscriptions,
         }
     }
@@ -398,6 +399,14 @@ impl LibraryView {
     /// Layout currently displayed by this library view.
     pub(crate) fn current_layout(&self) -> LibraryLayout {
         self.layout
+    }
+
+    /// Open the layout-aware Look popover on this library view.
+    pub(crate) fn open_look_popover(&mut self, cx: &mut Context<Self>) {
+        if !self.look_open {
+            self.look_open = true;
+            cx.notify();
+        }
     }
 
     /// Change the view criteria programmatically (e.g. "show updates" from a
@@ -594,26 +603,6 @@ impl LibraryView {
         cx.notify();
     }
 
-    #[cfg(test)]
-    pub(crate) fn is_greeting_open(&self) -> bool {
-        self.greeting_open
-    }
-
-    #[cfg(test)]
-    pub(crate) fn greeting_input_focused_for_test(&self, window: &Window, cx: &App) -> bool {
-        self.greeting_input
-            .as_ref()
-            .is_some_and(|(input, _)| input.focus_handle(cx).is_focused(window))
-    }
-
-    #[cfg(test)]
-    pub(crate) fn greeting_state_for_test(&self) -> (bool, Option<String>) {
-        (
-            self.ui_prefs.library_greeting,
-            self.ui_prefs.greeting_name.clone(),
-        )
-    }
-
     /// Move keyboard focus to the search field.
     pub fn focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.search.update(cx, |s, cx| s.focus(window, cx));
@@ -732,6 +721,9 @@ impl LibraryView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.grid_focus.is_focused(window) {
+            return;
+        }
         let Some(text) = typed_search_text(&event.keystroke) else {
             return;
         };
@@ -745,75 +737,23 @@ impl LibraryView {
         });
     }
 
-    fn open_greeting_popover(
-        &mut self,
-        current: &str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let initial = current.to_owned();
-        let input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .default_value(initial)
-                .placeholder(t("library.greeting.name_placeholder"))
-        });
-        input.update(cx, |s, cx| s.focus(window, cx));
-        let sub = cx.subscribe_in(&input, window, |this, _, event, _, cx| match event {
-            InputEvent::Change => cx.notify(),
-            InputEvent::PressEnter { .. } => this.save_greeting_name(cx),
-            _ => {}
-        });
-        self.greeting_input = Some((input, sub));
-        self.greeting_open = true;
-        cx.notify();
-    }
-
-    fn save_greeting_name(&mut self, cx: &mut Context<Self>) {
-        let raw = self
-            .greeting_input
-            .as_ref()
-            .map(|(input, _)| input.read(cx).value().trim().to_string())
-            .unwrap_or_default();
-        self.greeting_open = false;
-        self.greeting_input = None;
-        if raw.is_empty() {
-            self.ui_prefs.library_greeting = false;
-            self.ui_prefs.greeting_name = None;
-            persist_ui(cx, |u| {
-                u.library_greeting = false;
-                u.greeting_name = None;
-            });
-        } else {
-            self.ui_prefs.greeting_name = Some(raw.clone());
-            self.ui_prefs.library_greeting = true;
-            persist_ui(cx, move |u| {
-                u.greeting_name = Some(raw);
-                u.library_greeting = true;
-            });
-        }
-        cx.notify();
-    }
-
-    fn hide_greeting(&mut self, cx: &mut Context<Self>) {
-        self.greeting_open = false;
-        self.greeting_input = None;
-        self.ui_prefs.library_greeting = false;
-        persist_ui(cx, |u| u.library_greeting = false);
-        cx.notify();
-    }
-
     // ---- rendering --------------------------------------------------------------
 
+    /// Whether a separate top band above the tabs/toolbar is rendered (Steam
+    /// library hint, or standalone Refresh / Add game bar when tabs are hidden
+    /// or rendered inside the list).
+    pub(super) fn has_separate_header_band(&self, cx: &App) -> bool {
+        let tabs_in_header = !self.frame.toolbar_in_list && self.ui_prefs.library_quick_controls;
+        !tabs_in_header || irori_ui::hooks::steam_library_hint_shown(cx)
+    }
+
     fn render_header(&mut self, _window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (total, refreshing) = {
+        let (total, refreshing, user) = {
             let lib = models(cx).library.read(cx);
-            (lib.snapshot.len(), lib.refreshing)
+            (lib.snapshot.len(), lib.refreshing, lib.user.clone())
         };
-        let installed = self.frame.installed_count;
         let shown = self.frame.games.len();
         let filter = self.filters.read(cx).filter().clone();
-        let (shown_str, count_str, installed_str) =
-            (shown.to_string(), total.to_string(), installed.to_string());
         // Installing from GOG offline installers needs the GOG library.
         let gog_signed_in = models(cx)
             .accounts
@@ -821,173 +761,66 @@ impl LibraryView {
             .users
             .get(&Runner::Gog)
             .is_some_and(Option::is_some);
-        let greeting_on = self.ui_prefs.library_greeting;
-        let description = match (filter.is_narrowed(), total) {
-            (_, 0) => t("library.header.no_games"),
-            (true, 1) => t_args(
-                "library.header.shown_of_total_one",
-                &[("shown", &shown_str), ("total", &count_str)],
-            ),
-            (true, _) => t_args(
-                "library.header.shown_of_total_other",
-                &[("shown", &shown_str), ("total", &count_str)],
-            ),
-            (false, 1) if installed > 0 => t_args(
-                "library.header.count_installed_one",
-                &[("installed", &installed_str)],
-            ),
-            (false, 1) => t("library.common.games_one"),
-            (false, _) if installed > 0 => t_args(
-                "library.header.count_installed_other",
-                &[("count", &count_str), ("installed", &installed_str)],
-            ),
-            (false, _) => t_args("library.common.games_other", &[("count", &count_str)]),
-        };
-
-        let title_el: AnyElement = if greeting_on {
-            let pod = crate::greeting::current_part_of_day();
-            let resolved = crate::greeting::resolve_name(self.ui_prefs.greeting_name.as_deref());
-            let (before, trigger_label, after, initial_name, underlined) = match resolved {
-                Some(name) => {
-                    let (before, after) = pod.split_greeting();
-                    (before, SharedString::from(name.clone()), after, name, true)
+        let tabs_in_header = !self.frame.toolbar_in_list && self.ui_prefs.library_quick_controls;
+        let smart_ids = crate::views::smart_collection_ids(&user);
+        let active_tab =
+            crate::chips::active_tab_for(&filter, self.active_tab.as_ref(), &smart_ids);
+        let extra_chips = crate::chips::active_filter_chips(&filter, active_tab.as_ref(), &user);
+        let has_query = !filter.query.trim().is_empty();
+        // Never repeat the count already displayed on the active collection tab.
+        // Only show a compact "{shown} of {total}" counter when search or extra
+        // filters actually narrow the current view.
+        let narrowed_label = (total > 0 && (has_query || !extra_chips.is_empty())).then(|| {
+            let tab_total = match active_tab.as_ref() {
+                Some(crate::views::TabKey::All) => {
+                    self.frame.chip_counts.preset(crate::chips::PresetChip::All)
                 }
-                None => (
-                    SharedString::default(),
-                    pod.plain_greeting(),
-                    SharedString::default(),
-                    String::new(),
-                    false,
-                ),
-            };
-            let theme = cx.theme();
-            let primary = theme.primary;
-            let muted = theme.muted_foreground;
-            let view = cx.entity().downgrade();
-            let open_view = view.clone();
-            let save_view = view.clone();
-            let cancel_view = view.clone();
-            let hide_view = view.clone();
-            let input_entity = self.greeting_input.as_ref().map(|(input, _)| input.clone());
-            let input_focus = input_entity.as_ref().map(|i| i.focus_handle(cx));
-            let popover = Popover::new("library-greeting-popover")
-                .open(self.greeting_open)
-                .when_some(input_focus, |p, handle| p.track_focus(&handle))
-                .on_open_change(move |open, window, cx| {
-                    let initial = initial_name.clone();
-                    open_view
-                        .update(cx, |this, cx| {
-                            if *open {
-                                this.open_greeting_popover(&initial, window, cx);
-                            } else if this.greeting_open {
-                                this.greeting_open = false;
-                                this.greeting_input = None;
-                                cx.notify();
-                            }
-                        })
-                        .ok();
-                })
-                .trigger(GreetingTrigger {
-                    label: trigger_label,
-                    primary,
-                    underlined,
-                    selected: self.greeting_open,
-                })
-                .content(move |_, _, _| {
-                    let save_view = save_view.clone();
-                    let cancel_view = cancel_view.clone();
-                    let hide_view = hide_view.clone();
-                    let input = input_entity.clone();
-                    v_flex()
-                        .w(rems(19.))
-                        .gap_2p5()
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_semibold()
-                                .text_color(muted)
-                                .child(t("library.greeting.name_label")),
-                        )
-                        .when_some(input, |el, input| el.child(Input::new(&input).small()))
-                        .child(
-                            h_flex()
-                                .w_full()
-                                .justify_between()
-                                .gap_2()
-                                .child(
-                                    Button::new("greeting-hide")
-                                        .small()
-                                        .ghost()
-                                        .label(t("library.greeting.hide"))
-                                        .on_click(move |_, _, cx| {
-                                            hide_view
-                                                .update(cx, |this, cx| this.hide_greeting(cx))
-                                                .ok();
-                                        }),
-                                )
-                                .child(
-                                    h_flex()
-                                        .gap_1p5()
-                                        .child(
-                                            Button::new("greeting-cancel")
-                                                .small()
-                                                .ghost()
-                                                .label(t("library.common.cancel"))
-                                                .on_click(move |_, _, cx| {
-                                                    cancel_view
-                                                        .update(cx, |this, cx| {
-                                                            this.greeting_open = false;
-                                                            this.greeting_input = None;
-                                                            cx.notify();
-                                                        })
-                                                        .ok();
-                                                }),
-                                        )
-                                        .child(
-                                            Button::new("greeting-save")
-                                                .small()
-                                                .primary()
-                                                .label(t("library.common.save"))
-                                                .on_click(move |_, _, cx| {
-                                                    save_view
-                                                        .update(cx, |this, cx| {
-                                                            this.save_greeting_name(cx)
-                                                        })
-                                                        .ok();
-                                                }),
-                                        ),
-                                ),
-                        )
-                });
-            h_flex()
-                .items_baseline()
-                .text_3xl()
-                .font_extrabold()
-                .min_w_0()
-                .overflow_hidden()
-                .when(!before.is_empty(), |el| {
-                    el.child(div().flex_shrink_0().child(before))
-                })
-                .child(div().min_w_0().child(popover))
-                .when(!after.is_empty(), |el| {
-                    el.child(div().flex_shrink_0().child(after))
-                })
-                .into_any_element()
-        } else {
-            div()
-                .text_3xl()
-                .font_extrabold()
-                .truncate()
-                .child(t("library.header.title"))
-                .into_any_element()
-        };
+                Some(crate::views::TabKey::Installed) => self
+                    .frame
+                    .chip_counts
+                    .preset(crate::chips::PresetChip::Installed),
+                Some(crate::views::TabKey::Favorites) => self
+                    .frame
+                    .chip_counts
+                    .preset(crate::chips::PresetChip::Favourites),
+                Some(crate::views::TabKey::Collection(id)) => {
+                    Some(self.frame.chip_counts.collection(id))
+                }
+                _ => None,
+            }
+            .unwrap_or(total);
+            t_args(
+                "library.header.narrowed_count",
+                &[
+                    ("shown", &shown.to_string()),
+                    ("total", &tab_total.to_string()),
+                ],
+            )
+        });
+
+        let theme = cx.theme();
+        let muted = theme.muted_foreground;
+        let border = theme.border;
 
         let actions = h_flex()
-            .gap_2()
+            .gap_1p5()
+            .items_center()
             .flex_shrink_0()
+            .when_some(narrowed_label, |el, label| {
+                el.child(
+                    div()
+                        .debug_selector(|| "library-narrowed-count".into())
+                        .text_xs()
+                        .font_medium()
+                        .text_color(muted)
+                        .child(label),
+                )
+                .child(div().w(px(1.)).h(rems(0.95)).mx_0p5().bg(border))
+            })
             .child(
                 Button::new("library-refresh")
-                    .outline()
+                    .small()
+                    .ghost()
                     .icon(IconName::RefreshCw)
                     .tooltip(if refreshing {
                         t("library.header.refreshing")
@@ -1000,6 +833,8 @@ impl LibraryView {
             .child({
                 let view = cx.entity().downgrade();
                 Button::new("library-add-game")
+                    .small()
+                    .outline()
                     .icon(IconName::Plus)
                     .label(t("library.header.add_game"))
                     .dropdown_caret(true)
@@ -1041,32 +876,46 @@ impl LibraryView {
                         )
                     })
                     .into_any_element()
-            });
+            })
+            .into_any_element();
 
-        let header = h_flex()
-            .w_full()
-            .gap_4()
-            .justify_between()
-            .child(
-                v_flex().gap_1().min_w_0().child(title_el).child(
-                    div()
-                        .text_sm()
-                        .text_color(cx.theme().muted_foreground)
-                        .truncate()
-                        .child(description),
-                ),
-            )
-            .child(actions);
+        let (top_actions, tab_actions) = if tabs_in_header {
+            (None, Some(actions))
+        } else {
+            (Some(actions), None)
+        };
+
+        let steam_hint = self.render_steam_hint(cx);
+        let top_row = top_actions.map(|actions| {
+            h_flex()
+                .w_full()
+                .items_center()
+                .justify_end()
+                .child(actions)
+                .into_any_element()
+        });
+
+        let has_top_band = top_row.is_some() || steam_hint.is_some();
 
         v_flex()
-            .gap_4()
+            .gap_2p5()
             .px(rems(grid::EDGE_REM))
-            .pt_5()
-            .pb_3()
-            .child(header)
-            .children(self.render_steam_hint(cx))
+            .pt_3()
+            .pb_2()
+            .when(has_top_band, |el| {
+                el.child(
+                    v_flex()
+                        .gap_2p5()
+                        .track_focus(self.nav_focus.band(gamepad_nav::Band::Header))
+                        .on_key_down(cx.listener(|this, e, window, cx| {
+                            this.on_band_key_down(gamepad_nav::Band::Header, e, window, cx);
+                        }))
+                        .children(top_row)
+                        .children(steam_hint),
+                )
+            })
             .when(!self.frame.toolbar_in_list, |el| {
-                el.child(self.render_toolbar_block(&filter, cx))
+                el.child(self.render_toolbar_block(&filter, tab_actions, cx))
             })
             .child(irori_ui::tour::mark(
                 irori_ui::tour::anchors::LIBRARY_HEADER,
@@ -1149,7 +998,8 @@ impl LibraryView {
                     )
                     .into_any_element();
             }
-            return self.render_empty(window, cx);
+            let empty = self.render_empty(window, cx);
+            return self.wrap_empty_body(empty, cx);
         }
 
         if self.frame.games.is_empty() {
@@ -1185,17 +1035,20 @@ impl LibraryView {
                     ),
                 )
             };
-            return EmptyState::new(icon, title)
-                .description(description)
-                .action(
-                    Button::new("clear-filters")
-                        .icon(IconName::X)
-                        .label(t("library.no_match.clear"))
-                        .on_click(
-                            cx.listener(|this, _, window, cx| this.clear_filters(window, cx)),
-                        ),
-                )
-                .into_any_element();
+            return self.wrap_empty_body(
+                EmptyState::new(icon, title)
+                    .description(description)
+                    .action(
+                        Button::new("clear-filters")
+                            .icon(IconName::X)
+                            .label(t("library.no_match.clear"))
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.clear_filters(window, cx)),
+                            ),
+                    )
+                    .into_any_element(),
+                cx,
+            );
         }
 
         let view = cx.entity().downgrade();
@@ -1222,25 +1075,14 @@ impl LibraryView {
         let list = div()
             .size_full()
             .on_scroll_wheel(cx.listener(|this, _, _, cx| {
-                if this.filters_open
-                    || this.look_open
-                    || this.sort_open
-                    || this.tabs_manager_open
-                    || this.greeting_open
-                {
-                    if this.filters_open {
-                        this.filters_open = false;
-                        this.filters_panel
-                            .update(cx, |panel, _| panel.reset_more_open());
-                    }
+                if this.filters_open || this.look_open || this.sort_open || this.tabs_manager_open {
+                    this.filters_open = false;
                     this.look_open = false;
                     if this.sort_open {
                         this.sort_open = false;
                         this.sort_more_open = None;
                     }
                     this.tabs_manager_open = false;
-                    this.greeting_open = false;
-                    this.greeting_input = None;
                     cx.notify();
                 }
             }))
@@ -1325,19 +1167,25 @@ impl LibraryView {
                     cx.listener(|this, _: &ActivateSelected, w, cx| this.activate_focused(w, cx)),
                 )
                 .relative()
-                .h_full()
-                .min_h_0()
-                .map(|el| match layout {
-                    LibraryLayout::Focus => el.w(rems(self.frame.focus_rem)).flex_shrink_0(),
-                    _ => el.flex_1().min_w_0(),
-                })
+                .size_full()
                 .child(list)
                 .vertical_scrollbar(&self.scroll)
-                .children(list_toolbar)
-                .child(irori_ui::tour::mark(irori_ui::tour::anchors::LIBRARY_GAMES))
-                .when(layout == LibraryLayout::Focus, |el| {
-                    el.child(self.render_focus_handle(cx))
-                });
+                .child(irori_ui::tour::mark(irori_ui::tour::anchors::LIBRARY_GAMES));
+        // Keep the floating list toolbar and focus resize handle outside
+        // `GRID_CONTEXT` / `grid_focus` so their arrow keys are never stolen by
+        // the game grid.
+        let grid_column = div()
+            .debug_selector(|| "library-grid-column".into())
+            .relative()
+            .h_full()
+            .min_h_0()
+            .map(|el| match layout {
+                LibraryLayout::Focus => el.w(rems(self.frame.focus_rem)).flex_shrink_0(),
+                _ => el.flex_1().min_w_0(),
+            })
+            .child(content)
+            .children(list_toolbar);
+        let focus_handle = (layout == LibraryLayout::Focus).then(|| self.render_focus_handle(cx));
         let drawer = (layout == LibraryLayout::Grid && self.panels.drawer_open)
             .then(|| self.render_drawer(window, cx));
         let focus_page = (layout == LibraryLayout::Focus).then(|| self.render_focus_page(cx));
@@ -1351,7 +1199,8 @@ impl LibraryView {
             .on_drag_move(cx.listener(Self::on_drawer_drag))
             .on_drag_move(cx.listener(Self::on_focus_drag))
             .child(measure)
-            .child(content)
+            .child(grid_column)
+            .children(focus_handle)
             .children(focus_page)
             .children(drawer)
             .into_any_element()
@@ -1381,8 +1230,15 @@ impl LibraryView {
 
 impl Render for LibraryView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.language.changed() {
+            self.search.update(cx, |s, cx| {
+                s.set_placeholder(t("library.search.placeholder"), window, cx);
+            });
+        }
         self.prepare_frame(window, cx);
+        self.ensure_grid_selection(window, cx);
         self.sync_panel(window, cx);
+        self.register_focus_zones(window, cx);
         let bulk_bar = self.render_bulk_bar(cx);
         // Focus sits over the selected game's art, covers and page alike; the
         // other layouts show the background the user chose.
@@ -1423,6 +1279,16 @@ impl Render for LibraryView {
                 cx.listener(|this, _: &ToggleStatusGroups, _, cx| this.toggle_status_groups(cx)),
             )
             .on_action(cx.listener(|this, _: &ToggleModeGroups, _, cx| this.toggle_mode_groups(cx)))
+            .when(self.ui_prefs.library_quick_controls, |el| {
+                el.on_action(
+                    cx.listener(|this, _: &irori_ui::focus_zones::PrevTab, w, cx| {
+                        this.step_view_tab(-1, w, cx)
+                    }),
+                )
+                .on_action(cx.listener(
+                    |this, _: &irori_ui::focus_zones::NextTab, w, cx| this.step_view_tab(1, w, cx),
+                ))
+            })
             .on_drop(cx.listener(Self::on_paths_dropped))
             .size_full()
             .min_h_0()
@@ -1534,48 +1400,6 @@ pub(crate) fn typed_search_text(keystroke: &Keystroke) -> Option<String> {
     let text = keystroke.key_char.as_deref()?;
     (!text.is_empty() && text.chars().all(|c| !c.is_control() && !c.is_whitespace()))
         .then(|| text.to_string())
-}
-
-/// Clickable name (or plain greeting) trigger for the library greeting popover.
-#[derive(IntoElement)]
-struct GreetingTrigger {
-    label: SharedString,
-    primary: Hsla,
-    underlined: bool,
-    selected: bool,
-}
-
-impl Selectable for GreetingTrigger {
-    fn selected(mut self, selected: bool) -> Self {
-        self.selected = selected;
-        self
-    }
-
-    fn is_selected(&self) -> bool {
-        self.selected
-    }
-}
-
-impl RenderOnce for GreetingTrigger {
-    fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
-        let primary = self.primary;
-        div()
-            .id("library-greeting-name")
-            .debug_selector(|| "library-greeting-name".into())
-            .min_w_0()
-            .truncate()
-            .cursor_pointer()
-            .when(self.underlined, |el| {
-                el.border_b_2().border_color(if self.selected {
-                    primary
-                } else {
-                    primary.opacity(0.55)
-                })
-            })
-            .when(self.selected, |el| el.text_color(primary))
-            .hover(move |s| s.text_color(primary).border_color(primary))
-            .child(self.label)
-    }
 }
 
 #[cfg(test)]

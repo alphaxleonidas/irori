@@ -112,6 +112,37 @@ jobs:
           sudo apt-get install -y zsync desktop-file-utils patchelf
           echo "IRORI_APPIMAGETOOL=$tools/appimagetool" >> "$GITHUB_ENV"
           echo "IRORI_APPIMAGE_RUNTIME=$tools/runtime-$ARCH" >> "$GITHUB_ENV"
+      - name: Build bundled aria2c (opt-in BitTorrent engine)
+        run: |
+          aria2_dir="$RUNNER_TEMP/aria2-build"
+          mkdir -p "$aria2_dir"
+          curl -fsSLo "$aria2_dir/aria2-1.37.0.tar.xz" \
+            "https://github.com/aria2/aria2/releases/download/release-1.37.0/aria2-1.37.0.tar.xz"
+          printf '%s  %s\n' "60a420ad7085eb616cb6e2bdf0a7206d68ff3d37fb5a956dc44242eb2f79b66b" \
+            "$aria2_dir/aria2-1.37.0.tar.xz" | sha256sum -c
+          tar -xf "$aria2_dir/aria2-1.37.0.tar.xz" -C "$aria2_dir"
+          cd "$aria2_dir/aria2-1.37.0"
+          ./configure \
+            --enable-bittorrent \
+            --disable-metalink \
+            --disable-nls \
+            --without-gnutls \
+            --without-libnettle \
+            --without-libgmp \
+            --without-libgcrypt \
+            --without-libcares \
+            --without-libssh2 \
+            --without-sqlite3 \
+            --without-libuv \
+            --without-libxml2 \
+            --without-libexpat \
+            --with-openssl \
+            --with-libz
+          make -j"$(nproc)"
+          strip src/aria2c
+          ./src/aria2c --version | grep -q 'BitTorrent'
+          ./src/aria2c --version | grep -q 'HTTPS'
+          echo "IRORI_ARIA2_BIN=$aria2_dir/aria2-1.37.0/src/aria2c" >> "$GITHUB_ENV"
       - name: Tarball and AppImage
         run: |
           python packaging/package.py --platform linux --binary-dir target/release --output dist --appimage
@@ -124,6 +155,8 @@ jobs:
           "$appimage" --version | grep -E '^irori [0-9]+\.[0-9]+\.[0-9]+'
           IRORI_HOME="$RUNNER_TEMP/irori-home" "$appimage" list
           cd "$RUNNER_TEMP" && "$appimage" --appimage-extract > /dev/null
+          squashfs-root/usr/bin/aria2c --version | grep -q 'BitTorrent'
+          squashfs-root/usr/bin/aria2c --version | grep -q 'HTTPS'
           set +e
           squashfs-root/usr/bin/irori-sign-in --unsupported 2> error.txt
           status=$?
@@ -253,6 +286,8 @@ jobs:
           "$appimage" --version | grep -E '^irori [0-9]+\.[0-9]+\.[0-9]+'
           IRORI_HOME="$RUNNER_TEMP/irori-home" "$appimage" list
           cd "$RUNNER_TEMP" && "$appimage" --appimage-extract > /dev/null
+          squashfs-root/usr/bin/aria2c --version | grep -q 'BitTorrent'
+          squashfs-root/usr/bin/aria2c --version | grep -q 'HTTPS'
           set +e
           squashfs-root/usr/bin/irori-sign-in --unsupported 2> error.txt
           status=$?
@@ -390,6 +425,11 @@ jobs:
           arch: ${{ matrix.arch }}
           cache-key: flatpak-${{ matrix.arch }}-${{ hashFiles('Cargo.lock') }}
           upload-artifact: false
+      - name: Bundled aria2c starts inside the Flatpak
+        run: |
+          flatpak install --user --noninteractive --no-deps "./Irori-${{ needs.version.outputs.version }}-linux${{ matrix.suffix }}.flatpak"
+          flatpak run --user --command=/app/bin/aria2c app.irori.Irori --version | grep -q 'BitTorrent'
+          flatpak run --user --command=/app/bin/aria2c app.irori.Irori --version | grep -q 'HTTPS'
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: flatpak${{ matrix.suffix }}
@@ -416,6 +456,41 @@ jobs:
         with:
           python-version: '3.12'
       - run: cargo build --locked --release -p irori -p irori-sign-in
+      - name: Build bundled aria2c (opt-in BitTorrent engine)
+        run: |
+          aria2_dir="$RUNNER_TEMP/aria2-build"
+          mkdir -p "$aria2_dir"
+          curl -fsSLo "$aria2_dir/aria2-1.37.0.tar.xz" \
+            "https://github.com/aria2/aria2/releases/download/release-1.37.0/aria2-1.37.0.tar.xz"
+          printf '%s  %s\n' "60a420ad7085eb616cb6e2bdf0a7206d68ff3d37fb5a956dc44242eb2f79b66b" \
+            "$aria2_dir/aria2-1.37.0.tar.xz" | shasum -a 256 -c
+          tar -xf "$aria2_dir/aria2-1.37.0.tar.xz" -C "$aria2_dir"
+          cd "$aria2_dir/aria2-1.37.0"
+          PKG_CONFIG=/usr/bin/false \
+          CFLAGS="-O2 -mmacosx-version-min=12.0" \
+          CXXFLAGS="-O2 -mmacosx-version-min=12.0" \
+          ./configure \
+            --with-appletls \
+            --enable-bittorrent \
+            --disable-metalink \
+            --disable-nls \
+            --without-openssl \
+            --without-gnutls \
+            --without-libnettle \
+            --without-libgmp \
+            --without-libgcrypt \
+            --without-libcares \
+            --without-libssh2 \
+            --without-sqlite3 \
+            --without-libuv \
+            --without-libxml2 \
+            --without-libexpat \
+            --with-libz
+          make -j"$(sysctl -n hw.ncpu)"
+          strip src/aria2c
+          ./src/aria2c --version | grep -q 'BitTorrent'
+          ./src/aria2c --version | grep -q 'HTTPS'
+          echo "IRORI_ARIA2_BIN=$aria2_dir/aria2-1.37.0/src/aria2c" >> "$GITHUB_ENV"
       - name: Import the Developer ID certificate
         if: env.SIGNED == 'true'
         env:
@@ -472,6 +547,8 @@ jobs:
         run: |
           hdiutil attach -nobrowse -mountpoint "$RUNNER_TEMP/irori" dist/*.dmg
           "$RUNNER_TEMP/irori/Irori.app/Contents/MacOS/irori" --version
+          "$RUNNER_TEMP/irori/Irori.app/Contents/MacOS/aria2c" --version | grep -q 'BitTorrent'
+          "$RUNNER_TEMP/irori/Irori.app/Contents/MacOS/aria2c" --version | grep -q 'HTTPS'
           hdiutil detach "$RUNNER_TEMP/irori"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
@@ -530,6 +607,17 @@ jobs:
           github-artifact-id: ${{ steps.unsigned.outputs.artifact-id }}
           wait-for-completion: true
           output-artifact-directory: target/release
+      - name: Verify executable signatures
+        if: env.SIGNED == 'true'
+        shell: pwsh
+        run: |
+          foreach ($name in @('irori.exe', 'irori-sign-in.exe')) {
+            $path = Join-Path 'target\release' $name
+            $sig = Get-AuthenticodeSignature $path
+            if ($sig.Status -ne 'Valid') {
+              throw "$name does not have a valid Authenticode signature: $($sig.Status) ($($sig.StatusMessage))"
+            }
+          }
       - name: Zips
         run: python packaging/package.py --platform windows --binary-dir target/release --output dist --portable
       # Before the setup runs, so nothing it registers can hide what this left.
@@ -585,6 +673,15 @@ jobs:
           github-artifact-id: ${{ steps.unsigned-setup.outputs.artifact-id }}
           wait-for-completion: true
           output-artifact-directory: dist
+      - name: Verify installer signature
+        if: env.SIGNED == 'true'
+        shell: pwsh
+        run: |
+          $setup = Get-ChildItem dist\*-setup.exe | Select-Object -First 1
+          $sig = Get-AuthenticodeSignature $setup.FullName
+          if ($sig.Status -ne 'Valid') {
+            throw "$($setup.Name) does not have a valid Authenticode signature: $($sig.Status) ($($sig.StatusMessage))"
+          }
       - name: Install, start and uninstall
         shell: pwsh
         run: |
@@ -605,6 +702,17 @@ jobs:
             $info = (Get-Item (Join-Path $app $name)).VersionInfo
             if ($info.ProductName -ne 'Irori' -or $info.FileVersion -notmatch '^[0-9]+\.[0-9]+\.[0-9]+') { throw "$name has no embedded version details" }
           }
+          $checkIcon = @'
+          import ctypes, sys
+          shell32 = ctypes.windll.shell32
+          shell32.ExtractIconExW.argtypes = [ctypes.c_wchar_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint]
+          shell32.ExtractIconExW.restype = ctypes.c_uint
+          for path in sys.argv[1:]:
+              if shell32.ExtractIconExW(path, -1, None, None, 0) < 1:
+                  raise SystemExit(f'{path} has no embedded icon resource')
+          '@
+          python -c $checkIcon $setup.FullName (Join-Path $app 'irori.exe') (Join-Path $app 'irori-sign-in.exe')
+          if ($LASTEXITCODE -ne 0) { throw 'Embedded icon check failed' }
           $command = (Get-Item 'HKCU:\Software\Classes\irori\shell\open\command').GetValue('')
           if ($command -ne ('"' + (Join-Path $app 'irori.exe') + '" "%1"')) { throw "Invalid URL handler: $command" }
           if (!(Test-Path (Join-Path ([Environment]::GetFolderPath('Programs')) 'Irori.lnk'))) { throw 'Missing Start menu shortcut' }

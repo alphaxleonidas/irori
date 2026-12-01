@@ -9,6 +9,8 @@ mod render;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use actions::{open_config_folder, open_existing_directory};
+
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -17,21 +19,21 @@ use gpui_kit::component::input::{InputState, TextareaState};
 use gpui_kit::component::select::{SelectItem, SelectState};
 use gpui_kit::component::slider::SliderState;
 use gpui_kit::{
-    AnyView, Context, ElementId, Entity, IntoElement, ParentElement as _, Render, SharedString,
-    Subscription, Task, Window,
+    AnyView, Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _, Render,
+    SharedString, Styled as _, Subscription, Task, Window, div,
 };
 use irori_core::GameId;
 use irori_core::settings::{GameSettings, WineInstallation};
 use irori_runtime::discovery::WineSource;
 use irori_runtime::graphics::HostGraphics;
-use irori_ui::i18n::t;
+use irori_ui::i18n::{t, t_args};
 use irori_ui::{backend, models};
 use serde_json::Value;
 
 use crate::i18n::LanguageStamp;
 use crate::optiscaler::OptiscalerPanel;
 use crate::registry::{self, ActionKind, CustomKind, FieldSection, FieldSpec, Scope};
-use crate::widgets::more_options_disclosure;
+use crate::widgets::muted;
 
 /// Whether `game` is installed as this system's own build: native Linux
 /// on Linux, a Mac build on macOS.
@@ -184,10 +186,11 @@ pub struct SettingsForm {
     filter: FormFilter,
     /// Optional sub-tab filter active in SettingsView compact mode.
     subtab: Option<&'static str>,
-    /// Enables progressive disclosure, compact pairing, and "More options".
+    /// Enables compact layout (sub-tabs, parent hiding, and paired rows).
     compact: bool,
-    /// Disclosure keys (`<target>-<subtab>`) currently expanded by the user.
-    expanded_advanced: HashSet<String>,
+    /// Field briefly highlighted after a deep link from global search.
+    highlighted_field: Option<&'static str>,
+    highlight_timer: Option<Task<()>>,
     busy: HashSet<ActionKind>,
     import_summary: Option<SharedString>,
     heroic_detected: bool,
@@ -197,6 +200,8 @@ pub struct SettingsForm {
     playnite_detected: bool,
     /// Self-contained panels (controllers, EOS overlay, EGL sync, save sync).
     panels: HashMap<&'static str, AnyView>,
+    /// Whether the LaunchBox storage panel has active or stored content to show.
+    launchbox_visible: bool,
     /// Per-game OptiScaler panel when built for `FormTarget::Game`.
     optiscaler_panel: Option<Entity<OptiscalerPanel>>,
     /// Game target: the game is installed as this system's own build.
@@ -262,7 +267,8 @@ impl SettingsForm {
             filter: FormFilter::Sections(sections),
             subtab: None,
             compact: false,
-            expanded_advanced: HashSet::new(),
+            highlighted_field: None,
+            highlight_timer: None,
             busy: HashSet::new(),
             import_summary: None,
             heroic_detected: irori_ui::hooks::heroic_detected(),
@@ -271,6 +277,7 @@ impl SettingsForm {
             faugus_detected: irori_ui::hooks::faugus_detected(),
             playnite_detected: irori_extras::playnite::is_installed(),
             panels: HashMap::new(),
+            launchbox_visible: false,
             optiscaler_panel: None,
             native: false,
             supports_optiscaler: false,
@@ -343,7 +350,7 @@ impl SettingsForm {
         cx.notify();
     }
 
-    /// Enable compact progressive-disclosure layout (used by App Settings).
+    /// Enable compact App Settings layout (sub-tabs, parent hiding, and paired rows).
     pub(crate) fn set_compact(&mut self, compact: bool, cx: &mut Context<Self>) {
         if self.compact != compact {
             self.compact = compact;
@@ -357,21 +364,6 @@ impl SettingsForm {
             self.subtab = subtab;
             cx.notify();
         }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn set_advanced_open_for_test(
-        &mut self,
-        key: &str,
-        open: bool,
-        cx: &mut Context<Self>,
-    ) {
-        if open {
-            self.expanded_advanced.insert(key.to_string());
-        } else {
-            self.expanded_advanced.remove(key);
-        }
-        cx.notify();
     }
 
     #[cfg(test)]
@@ -399,6 +391,45 @@ impl SettingsForm {
     pub fn overridden_count(&self) -> usize {
         self.overridden.len()
     }
+
+    /// Reveal `spec` inside the current section/sub-tab and briefly highlight
+    /// its row. Returns `false` if the field is currently hidden behind a
+    /// disabled parent or unsupported hardware filter in compact mode.
+    pub(crate) fn reveal_field(
+        &mut self,
+        spec: &'static FieldSpec,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.compact
+            && (crate::layout::is_hidden_by_parent(spec, &self.snapshot)
+                || (matches!(self.target, FormTarget::Defaults) && self.hardware_blocked(spec)))
+        {
+            self.highlighted_field = None;
+            self.highlight_timer = None;
+            return false;
+        }
+        self.highlighted_field = Some(spec.path);
+        let path = spec.path;
+        self.highlight_timer = Some(cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(2500))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.highlighted_field == Some(path) {
+                    this.highlighted_field = None;
+                    cx.notify();
+                }
+            });
+        }));
+        cx.notify();
+        true
+    }
+
+    #[cfg(test)]
+    pub(crate) fn highlighted_field_for_test(&self) -> Option<&'static str> {
+        self.highlighted_field
+    }
 }
 
 impl Render for SettingsForm {
@@ -413,31 +444,37 @@ impl Render for SettingsForm {
         };
         let fields: Vec<&'static FieldSpec> = self.visible_fields().collect();
         if self.compact && !searching {
-            let (essential, advanced): (Vec<_>, Vec<_>) = fields
-                .into_iter()
-                .partition(|f| !crate::layout::is_advanced(f) && !self.hardware_blocked(f));
-            let mut body =
-                self.render_field_list(&essential, multi_section, true, true, window, cx);
-            if !advanced.is_empty() {
-                let bucket_key = self.advanced_bucket_key();
-                let open = self.expanded_advanced.contains(&bucket_key);
-                let count = advanced.len();
-                let toggle_key = bucket_key.clone();
-                body = body.child(more_options_disclosure(
-                    ElementId::Name(format!("more-{bucket_key}").into()),
-                    open,
-                    count,
-                    cx.listener(move |this, _, _, cx| {
-                        if !this.expanded_advanced.remove(&toggle_key) {
-                            this.expanded_advanced.insert(toggle_key.clone());
-                        }
-                        cx.notify();
-                    }),
-                    || {
-                        self.render_field_list(&advanced, multi_section, true, true, window, cx)
-                            .into_any_element()
-                    },
-                ));
+            let (fields, blocked_count) = if matches!(self.target, FormTarget::Defaults) {
+                let mut available = Vec::with_capacity(fields.len());
+                let mut blocked = 0usize;
+                for spec in fields {
+                    if self.hardware_blocked(spec) {
+                        blocked += 1;
+                    } else {
+                        available.push(spec);
+                    }
+                }
+                (available, blocked)
+            } else {
+                (fields, 0)
+            };
+            let mut body = self.render_field_list(&fields, multi_section, true, true, window, cx);
+            if blocked_count > 0 {
+                let note = if blocked_count == 1 {
+                    t("settings.form.hardware_hidden_one")
+                } else {
+                    t_args(
+                        "settings.form.hardware_hidden_other",
+                        &[("count", &blocked_count.to_string())],
+                    )
+                };
+                body = body.child(
+                    div()
+                        .id("defaults-hardware-hidden")
+                        .debug_selector(|| "defaults-hardware-hidden".into())
+                        .pt_3()
+                        .child(muted(note, cx).text_xs()),
+                );
             }
             return body;
         }

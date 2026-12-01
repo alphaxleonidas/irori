@@ -30,6 +30,7 @@ mod idle;
 mod library;
 mod log;
 mod look;
+mod osk;
 mod overlay;
 mod page;
 mod settings;
@@ -38,6 +39,7 @@ mod spotlight;
 mod system;
 mod tile;
 mod wall;
+mod welcome;
 
 #[cfg(test)]
 pub(crate) mod tests;
@@ -68,9 +70,9 @@ use crate::layout::home::{Dir, grid_move, wall_step};
 use crate::layout::wheel::{WheelTravel, WheelView};
 use crate::layout::{GridStep, HomeLayout, Metrics, grid_step};
 use crate::model::{
-    Chip, GameAction, GameState, LibraryFilter, PageRow, Row, Show, StatusFilter, build_rows,
-    cover_action, cycle, disabled_reason, install_platforms, library_games, main_action, page_rows,
-    show_options,
+    Chip, GameAction, GameState, LibraryFilter, PagePaneTab, PageRow, Row, Show, StatusFilter,
+    build_rows, cover_action, cycle, disabled_reason, filter_row_games, install_platforms,
+    library_games, main_action, page_rows, show_options,
 };
 use crate::theme::ShelfKind;
 use irori_services::{LibrarySnapshot, UserData};
@@ -100,13 +102,19 @@ impl Tab {
 }
 
 /// The game page over the tabs.
-#[derive(Debug, Clone, PartialEq, Eq)]
 struct GamePage {
     id: GameId,
     /// Focused row.
     ix: usize,
     /// Platform the Install row installs for, when chosen.
     platform: Option<InstallPlatform>,
+    /// Active info tab in the right preview pane (when the game log is off).
+    pane_tab: PagePaneTab,
+    /// Locally cached compat, achievements, HLTB, and override count loaded
+    /// off the UI thread so `render` never blocks on disk or network I/O.
+    extras: page::PageExtras,
+    /// Background loader cancelled automatically when the page closes or switches.
+    _load_task: Option<Task<()>>,
 }
 
 /// What covers the screen above the tabs and pages.
@@ -132,6 +140,25 @@ enum Overlay {
     },
 }
 
+/// Where Home's focus is for single-strip layouts (`Cinema`, `Spotlight`,
+/// `Carousel`): on the games strip, or on the horizontal shelf/collection bar
+/// above it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum HomeFocus {
+    #[default]
+    Games,
+    ShelfBar,
+}
+
+/// Whether `layout` uses the horizontal shelf/collection rail navigated by
+/// pressing Up from the games strip and Left/Right along the rail.
+pub(super) fn uses_shelf_rail(layout: HomeLayout) -> bool {
+    matches!(
+        layout,
+        HomeLayout::Cinema | HomeLayout::Spotlight | HomeLayout::Carousel
+    )
+}
+
 /// Where the Library tab's focus is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LibraryFocus {
@@ -139,8 +166,23 @@ enum LibraryFocus {
     Grid,
 }
 
+/// In-place search state for the active Home shelf or user collection.
+struct HomeSearch {
+    input: Entity<InputState>,
+    query: String,
+    /// Shelf/collection id (`RowKind::id()`) currently being filtered.
+    row_id: Option<SharedString>,
+    /// Cached filtered games for `row_id`.
+    games: Vec<Arc<GameInfo>>,
+    /// Inline keyboard search bar is open on Home.
+    searching: bool,
+    /// Controller virtual keyboard is open on Home.
+    osk: Option<crate::osk::OskState>,
+}
+
 /// The Library tab's state: filter, the games it yields (derived when the
-/// library, user data or filter change), focus and search.
+/// library, user data or filter change), focus, keyboard search and controller
+/// on-screen keyboard.
 struct LibraryTab {
     filter: LibraryFilter,
     games: Vec<Arc<GameInfo>>,
@@ -149,6 +191,7 @@ struct LibraryTab {
     ix: usize,
     search: Entity<InputState>,
     searching: bool,
+    osk: Option<crate::osk::OskState>,
 }
 
 /// The Big Picture view (route [`irori_ui::Route::BigPicture`]). Owns its
@@ -176,6 +219,9 @@ pub struct BigPictureView {
     show_options: Option<(ShowKey, Rc<Vec<Show>>)>,
     show_option_computes: usize,
     grid: FocusGrid,
+    home_focus: HomeFocus,
+    home_search: HomeSearch,
+    last_input_source: gamepad::InputSource,
     library: LibraryTab,
     /// Wheel travel not yet turned into a focus move.
     wheel: WheelTravel,
@@ -200,6 +246,15 @@ pub struct BigPictureView {
     _clock_task: Task<()>,
     /// The idle screen and its timer.
     idle: idle::Idle,
+    /// First-run controller welcome flow, shown until completed or skipped.
+    welcome: Option<welcome::WelcomeState>,
+    /// Focused action on the controller-navigable empty state.
+    empty_ix: usize,
+    /// Addable ROM folders discovered off the UI thread for Welcome / Empty.
+    found_roms: Vec<std::path::PathBuf>,
+    /// Whether adding discovered ROM folders is currently running.
+    adding_roms: bool,
+    language: irori_ui::i18n::LanguageStamp,
     _editor_subscription: Option<Subscription>,
     _subscriptions: Vec<Subscription>,
 }
@@ -210,10 +265,13 @@ type ShowKey = (u64, usize);
 /// Where the focus is and what is open, for the navigation sounds.
 type NavKey = (
     Tab,
-    Option<(GameId, usize)>,
-    (bool, bool, bool),
+    Option<(GameId, usize, PagePaneTab)>,
+    (bool, bool, bool, bool),
     Option<Overlay>,
+    Option<welcome::WelcomeState>,
+    usize,
     FocusGrid,
+    HomeFocus,
     LibraryFocus,
     usize,
 );
@@ -226,7 +284,7 @@ fn nav_cue(input: GamepadInput, changed: bool, editing: bool) -> Option<crate::n
     use crate::nav_sound::Cue;
     match input {
         GamepadInput::Confirm | GamepadInput::Alt => Some(Cue::Confirm),
-        GamepadInput::Menu if changed => Some(Cue::Confirm),
+        GamepadInput::Search | GamepadInput::Menu if changed => Some(Cue::Confirm),
         GamepadInput::Back if changed => Some(Cue::Back),
         GamepadInput::PrevPage | GamepadInput::NextPage if changed => Some(Cue::Tab),
         input if input.is_directional() && (changed || editing) => Some(Cue::Move),
@@ -248,6 +306,8 @@ impl BigPictureView {
         let m = models(cx).clone();
         let search = cx
             .new(|cx| InputState::new(window, cx).placeholder(t("bigpicture.search.placeholder")));
+        let home_search_input = cx
+            .new(|cx| InputState::new(window, cx).placeholder(t("bigpicture.search.placeholder")));
         let mut subscriptions = vec![
             cx.observe(&m.library, |this, _, cx| {
                 this.refresh(cx);
@@ -255,8 +315,9 @@ impl BigPictureView {
             }),
             cx.observe(&m.settings, |this, settings, cx| {
                 let ui = settings.read(cx).app.ui.clone();
-                irori_ui::theme::set_zoom(ui.big_picture_zoom(), cx);
+                irori_ui::theme::set_zoom(Some(ui.big_picture_zoom()), cx);
                 this.look.follow_settings(&ui);
+                this.refresh_page_overrides(cx);
                 this.refresh(cx);
                 this.schedule_idle(cx);
                 cx.notify();
@@ -268,6 +329,7 @@ impl BigPictureView {
             cx.on_focus_lost(window, |this, window, cx| {
                 let naming = this.look.editor.as_ref().is_some_and(|e| e.naming);
                 if !this.library.searching
+                    && !this.home_search.searching
                     && !naming
                     && this.settings.is_none()
                     && !this.log_filter.editing
@@ -289,6 +351,23 @@ impl BigPictureView {
                     cx.notify();
                 },
             ),
+            cx.subscribe_in(
+                &home_search_input,
+                window,
+                |this, _, event: &InputEvent, window, cx| {
+                    match event {
+                        InputEvent::Change => {
+                            this.sync_home_search(cx);
+                            this.after_focus_change(cx);
+                        }
+                        InputEvent::PressEnter { .. } | InputEvent::Blur => {
+                            this.close_home_search_input(window, cx);
+                        }
+                        _ => {}
+                    }
+                    cx.notify();
+                },
+            ),
         ];
         if let Some(pad) = gamepad::model(cx) {
             subscriptions.push(cx.observe(&pad, |_, _, cx| cx.notify()));
@@ -297,8 +376,8 @@ impl BigPictureView {
         subscriptions.push(log_filter_subscription);
 
         // Big Picture's own interface size, for TVs, while it shows.
-        irori_ui::theme::set_zoom(m.settings.read(cx).app.ui.big_picture_zoom(), cx);
-        cx.on_release(|_, cx| irori_ui::theme::set_zoom(1.0, cx))
+        irori_ui::theme::set_zoom(Some(m.settings.read(cx).app.ui.big_picture_zoom()), cx);
+        cx.on_release(|_, cx| irori_ui::theme::set_zoom(None, cx))
             .detach();
 
         // Fullscreen unless the user keeps Big Picture in the window; only a
@@ -342,6 +421,16 @@ impl BigPictureView {
             rows: Vec::new(),
             rows_key: None,
             grid: FocusGrid::default(),
+            home_focus: HomeFocus::Games,
+            home_search: HomeSearch {
+                input: home_search_input,
+                query: String::new(),
+                row_id: None,
+                games: Vec::new(),
+                searching: false,
+                osk: None,
+            },
+            last_input_source: gamepad::InputSource::Keyboard,
             library: LibraryTab {
                 filter: LibraryFilter::default(),
                 games: Vec::new(),
@@ -350,6 +439,7 @@ impl BigPictureView {
                 ix: 0,
                 search,
                 searching: false,
+                osk: None,
             },
             wheel: WheelTravel::default(),
             hovered_cover: None,
@@ -367,9 +457,17 @@ impl BigPictureView {
             hero_task: None,
             _clock_task: clock_task,
             idle: idle::Idle::new(),
+            welcome: welcome::should_show_welcome().then(welcome::WelcomeState::default),
+            empty_ix: 0,
+            found_roms: Vec::new(),
+            adding_roms: false,
+            language: irori_ui::i18n::LanguageStamp::new(),
             _editor_subscription: None,
             _subscriptions: subscriptions,
         };
+        if this.welcome.is_some() || m.library.read(cx).snapshot.games.is_empty() {
+            this.probe_rom_folders(window, cx);
+        }
         this.load_user_themes(window, cx);
         this.refresh_power(cx);
         this.refresh_outputs(cx);
@@ -412,11 +510,153 @@ impl BigPictureView {
     fn tab_game(&self) -> Option<&Arc<GameInfo>> {
         match self.tab {
             Tab::Home => {
-                let (row, col) = self.grid.focused(&self.lens())?;
-                self.rows.get(row)?.games.get(col)
+                let (row, col) = self.home_focused()?;
+                self.home_games(row).get(col)
             }
             Tab::Library => self.library.games.get(self.library.ix),
         }
+    }
+
+    /// Index of the Home row currently pinned by an active Home search, if any.
+    pub(super) fn active_home_search_row(&self) -> Option<usize> {
+        let active = !self.home_search.query.is_empty()
+            || self.home_search.osk.is_some()
+            || self.home_search.searching;
+        if !active {
+            return None;
+        }
+        let id = self.home_search.row_id.as_ref()?;
+        self.rows.iter().position(|r| r.kind.id() == *id)
+    }
+
+    /// Games shown on Home row `row_ix` (filtered when Home search is active
+    /// on that row, otherwise the full shelf/collection).
+    pub(super) fn home_games(&self, row_ix: usize) -> &[Arc<GameInfo>] {
+        if self.active_home_search_row() == Some(row_ix) && !self.home_search.query.is_empty() {
+            return &self.home_search.games;
+        }
+        self.rows
+            .get(row_ix)
+            .map_or(&[], |row| row.games.as_slice())
+    }
+
+    /// Focused `(row, col)` on Home, keeping the active search collection
+    /// pinned even while a query matches zero games.
+    pub(super) fn home_focused(&self) -> Option<(usize, usize)> {
+        if let Some(row_ix) = self.active_home_search_row() {
+            let len = self.home_games(row_ix).len();
+            let col = self.grid.column(row_ix).min(len.saturating_sub(1));
+            return Some((row_ix, col));
+        }
+        self.grid.focused(&self.lens())
+    }
+
+    /// Title of the Home shelf/collection currently being searched.
+    pub(super) fn home_search_row_title(&self) -> Option<SharedString> {
+        let row_ix = self
+            .active_home_search_row()
+            .or_else(|| self.home_focused().map(|(r, _)| r))?;
+        self.rows.get(row_ix).map(|r| r.kind.title())
+    }
+
+    /// Recompute the filtered Home row games from `home_search.input`.
+    pub(super) fn sync_home_search(&mut self, cx: &App) {
+        self.home_search.query = self.home_search.input.read(cx).value().trim().to_string();
+        if let Some(id) = self.home_search.row_id.as_ref()
+            && let Some(row_ix) = self.rows.iter().position(|r| r.kind.id() == *id)
+        {
+            self.home_search.games =
+                filter_row_games(&self.rows[row_ix].games, &self.home_search.query);
+            let lens = self.lens();
+            if !self.home_search.games.is_empty() {
+                let col = self
+                    .grid
+                    .column(row_ix)
+                    .min(self.home_search.games.len().saturating_sub(1));
+                self.grid.set(row_ix, col, &lens);
+            }
+        } else {
+            self.home_search.row_id = None;
+            self.home_search.games.clear();
+        }
+    }
+
+    /// Clear Home collection search state and reset its text input.
+    pub(super) fn clear_home_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let was_active = !self.home_search.query.is_empty()
+            || self.home_search.row_id.is_some()
+            || self.home_search.searching
+            || self.home_search.osk.is_some();
+        if !was_active {
+            return;
+        }
+        self.home_search.query.clear();
+        self.home_search.row_id = None;
+        self.home_search.games.clear();
+        self.home_search.searching = false;
+        self.home_search.osk = None;
+        self.home_search
+            .input
+            .update(cx, |s, cx| s.set_value(String::new(), window, cx));
+        self.after_focus_change(cx);
+    }
+
+    fn reset_home_search_state(&mut self) {
+        self.home_search.query.clear();
+        self.home_search.row_id = None;
+        self.home_search.games.clear();
+        self.home_search.searching = false;
+        self.home_search.osk = None;
+    }
+
+    /// Open search scoped to the currently focused Home shelf/collection.
+    fn open_home_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((row_ix, _)) = self.home_focused() else {
+            return;
+        };
+        let row_id = self.rows[row_ix].kind.id();
+        let row_title = self.rows[row_ix].kind.title();
+        if self.home_search.row_id.as_ref() != Some(&row_id) {
+            self.home_search.query.clear();
+            self.home_search.row_id = Some(row_id);
+            self.home_search
+                .input
+                .update(cx, |s, cx| s.set_value(String::new(), window, cx));
+        }
+        let placeholder = irori_ui::i18n::t_args(
+            "bigpicture.search.in_collection",
+            &[("name", row_title.as_str())],
+        );
+        self.home_search
+            .input
+            .update(cx, |s, cx| s.set_placeholder(placeholder, window, cx));
+        self.sync_home_search(cx);
+        self.home_focus = HomeFocus::Games;
+        let from_controller = self.last_input_source == gamepad::InputSource::Controller;
+        if from_controller {
+            self.home_search.searching = false;
+            self.home_search.osk = Some(crate::osk::OskState::default());
+        } else {
+            self.home_search.osk = None;
+            self.home_search.searching = true;
+            self.home_search
+                .input
+                .update(cx, |s, cx| s.focus(window, cx));
+        }
+        self.after_focus_change(cx);
+    }
+
+    pub(super) fn close_home_search_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.home_search.searching {
+            return;
+        }
+        self.home_search.searching = false;
+        if self.home_search.query.is_empty() {
+            self.home_search.row_id = None;
+            self.home_search.games.clear();
+        }
+        self.focus.focus(window, cx);
+        self.after_focus_change(cx);
     }
 
     /// A game by id, from the library or (for one hidden meanwhile) the
@@ -451,7 +691,9 @@ impl BigPictureView {
     }
 
     fn lens(&self) -> Vec<usize> {
-        self.rows.iter().map(|r| r.games.len()).collect()
+        (0..self.rows.len())
+            .map(|i| self.home_games(i).len())
+            .collect()
     }
 
     fn metrics(&self, window: &Window) -> Metrics {
@@ -500,6 +742,7 @@ impl BigPictureView {
             {
                 self.grid.set(row, col, &lens);
             }
+            self.sync_home_search(cx);
         }
 
         let options = self.show_options(&snapshot, &user);
@@ -508,12 +751,10 @@ impl BigPictureView {
         if !options.contains(&lib.filter.show) {
             lib.filter.show = Default::default();
         }
-        // Only a deleted category gives way; others coming or going don't.
-        lib.filter.category = crate::model::live_category(&user, &lib.filter);
         let key = (snapshot.revision, user_ptr, lib.filter.clone());
         if lib.key.as_ref() != Some(&key) {
             let previous = lib.games.get(lib.ix).map(|g| g.id());
-            lib.games = library_games(&snapshot, &user, &lib.filter, &categories);
+            lib.games = library_games(&snapshot, &user, &lib.filter);
             lib.key = Some(key);
             lib.ix = previous
                 .and_then(|id| lib.games.iter().position(|g| g.id() == id))
@@ -570,14 +811,18 @@ impl BigPictureView {
     fn nav_key(&self) -> NavKey {
         (
             self.tab,
-            self.page.as_ref().map(|p| (p.id.clone(), p.ix)),
+            self.page.as_ref().map(|p| (p.id.clone(), p.ix, p.pane_tab)),
             (
                 self.show_log,
                 self.settings.is_some(),
                 self.look.editor.is_some(),
+                self.active_osk().is_some(),
             ),
             self.overlay.clone(),
+            self.welcome,
+            self.empty_ix,
             self.grid.clone(),
+            self.home_focus,
             self.library.focus,
             self.library.ix,
         )
@@ -589,8 +834,9 @@ impl BigPictureView {
         if self.note_input(cx) {
             return;
         }
+        self.last_input_source = gamepad::last_input_source();
         let before = self.nav_key();
-        let editing = self.look.editor.is_some();
+        let editing = self.look.editor.is_some() || self.library.osk.is_some();
         self.route_input(input, window, cx);
         if let Some(cue) = nav_cue(input, before != self.nav_key(), editing) {
             crate::nav_sound::play(cue, cx);
@@ -603,7 +849,9 @@ impl BigPictureView {
             crate::exit_big_picture(cx);
             return;
         }
-        if self.settings.is_some() {
+        if self.welcome.is_some() {
+            self.welcome_input(input, window, cx);
+        } else if self.settings.is_some() {
             // The settings have the keyboard; an input reaching the root
             // (after a click on the top bar) goes back to them.
             if input == GamepadInput::Back {
@@ -615,8 +863,12 @@ impl BigPictureView {
             self.overlay_input(overlay, input, window, cx);
         } else if self.look.editor.is_some() {
             self.editor_input(input, window, cx);
+        } else if self.active_osk().is_some() {
+            self.osk_input(input, window, cx);
         } else if input == GamepadInput::Menu {
             self.open_menu(cx);
+        } else if models(cx).library.read(cx).snapshot.games.is_empty() {
+            self.empty_input(input, window, cx);
         } else if self.page.is_some() {
             self.page_input(input, window, cx);
         } else if matches!(input, GamepadInput::PrevPage | GamepadInput::NextPage) {
@@ -648,11 +900,59 @@ impl BigPictureView {
     fn set_tab(&mut self, tab: Tab, cx: &mut Context<Self>) {
         if self.tab != tab {
             self.tab = tab;
+            self.home_focus = HomeFocus::Games;
+            self.library.osk = None;
+            self.reset_home_search_state();
             self.after_focus_change(cx);
         }
     }
 
     fn home_input(&mut self, input: GamepadInput, window: &mut Window, cx: &mut Context<Self>) {
+        if input == GamepadInput::Search {
+            self.open_home_search(window, cx);
+            return;
+        }
+        let layout = self.look.layout();
+        if uses_shelf_rail(layout) {
+            match self.home_focus {
+                HomeFocus::ShelfBar => {
+                    match input {
+                        GamepadInput::Left => {
+                            self.clear_home_search(window, cx);
+                            let lens = self.lens();
+                            if self.grid.apply(crate::grid::GridMove::Up, &lens) {
+                                self.after_focus_change(cx);
+                            }
+                        }
+                        GamepadInput::Right => {
+                            self.clear_home_search(window, cx);
+                            let lens = self.lens();
+                            if self.grid.apply(crate::grid::GridMove::Down, &lens) {
+                                self.after_focus_change(cx);
+                            }
+                        }
+                        GamepadInput::Down | GamepadInput::Confirm | GamepadInput::Back => {
+                            self.home_focus = HomeFocus::Games;
+                            cx.notify();
+                        }
+                        _ => {}
+                    }
+                    return;
+                }
+                HomeFocus::Games => match input {
+                    GamepadInput::Up => {
+                        if self.rows.len() > 1 {
+                            self.home_focus = HomeFocus::ShelfBar;
+                            cx.notify();
+                        }
+                        return;
+                    }
+                    GamepadInput::Down => return,
+                    _ => {}
+                },
+            }
+        }
+
         let dir = match input {
             GamepadInput::Up => Dir::Up,
             GamepadInput::Down => Dir::Down,
@@ -669,13 +969,17 @@ impl BigPictureView {
                 return;
             }
             GamepadInput::Back => {
-                crate::exit_big_picture(cx);
+                if !self.home_search.query.is_empty() || self.home_search.row_id.is_some() {
+                    self.clear_home_search(window, cx);
+                } else {
+                    crate::exit_big_picture(cx);
+                }
                 return;
             }
             _ => return,
         };
+        let prev_row = self.home_focused().map(|(r, _)| r);
         let lens = self.lens();
-        let layout = self.look.layout();
         let moved = if layout == HomeLayout::Wall {
             let cols = self.metrics(window).wall().cols;
             match self
@@ -693,11 +997,19 @@ impl BigPictureView {
             self.grid.apply(grid_move(layout, dir), &lens)
         };
         if moved {
+            if self.grid.focused(&lens).map(|(r, _)| r) != prev_row {
+                self.clear_home_search(window, cx);
+            }
             self.after_focus_change(cx);
         }
     }
 
     fn library_input(&mut self, input: GamepadInput, window: &mut Window, cx: &mut Context<Self>) {
+        if input == GamepadInput::Search {
+            let from_controller = self.last_input_source == gamepad::InputSource::Controller;
+            self.activate_chip(Chip::Search, from_controller, window, cx);
+            return;
+        }
         let len = self.library.games.len();
         match self.library.focus {
             LibraryFocus::Chips(chip) => match input {
@@ -710,7 +1022,14 @@ impl BigPictureView {
                 ),
                 GamepadInput::Down if len > 0 => self.set_library_focus(LibraryFocus::Grid, cx),
                 GamepadInput::Confirm | GamepadInput::Alt => {
-                    self.activate_chip(Chip::ALL[chip.min(Chip::ALL.len() - 1)], window, cx)
+                    let from_controller =
+                        self.last_input_source == gamepad::InputSource::Controller;
+                    self.activate_chip(
+                        Chip::ALL[chip.min(Chip::ALL.len() - 1)],
+                        from_controller,
+                        window,
+                        cx,
+                    )
                 }
                 GamepadInput::Back if len > 0 => self.set_library_focus(LibraryFocus::Grid, cx),
                 GamepadInput::Back => self.set_tab(Tab::Home, cx),
@@ -761,9 +1080,16 @@ impl BigPictureView {
         cx.notify();
     }
 
-    /// Confirm on a chip: the next value of Show, Sort or Status, or the
-    /// search field.
-    fn activate_chip(&mut self, chip: Chip, window: &mut Window, cx: &mut Context<Self>) {
+    /// Confirm on a chip: the next value of Show, Sort or Install, or search
+    /// (on-screen virtual keyboard when activated from a controller, else the
+    /// native keyboard search field).
+    fn activate_chip(
+        &mut self,
+        chip: Chip,
+        from_controller: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.library.focus =
             LibraryFocus::Chips(Chip::ALL.iter().position(|c| *c == chip).unwrap_or(0));
         match chip {
@@ -784,14 +1110,14 @@ impl BigPictureView {
                 let filter = &mut self.library.filter;
                 filter.status = cycle(&StatusFilter::ALL, filter.status)
             }
-            Chip::Category => {
-                let user = models(cx).library.read(cx).user.clone();
-                let filter = &mut self.library.filter;
-                filter.category = crate::model::next_category(&user, filter.category.as_ref());
-            }
             Chip::Search => {
-                self.library.searching = true;
-                self.library.search.update(cx, |s, cx| s.focus(window, cx));
+                if from_controller {
+                    self.open_osk(cx);
+                } else {
+                    self.library.osk = None;
+                    self.library.searching = true;
+                    self.library.search.update(cx, |s, cx| s.focus(window, cx));
+                }
             }
         }
         // `refresh` keeps the focused game when the new list still has it.
@@ -822,8 +1148,18 @@ impl BigPictureView {
             return;
         };
         if matches!(input, GamepadInput::PrevPage | GamepadInput::NextPage) {
-            // The shoulders (Page Up and Down) page through the log.
-            self.scroll_log_page(input == GamepadInput::NextPage, cx);
+            if self.log.is_some() {
+                // The shoulders (Page Up and Down) page through the log.
+                self.scroll_log_page(input == GamepadInput::NextPage, cx);
+            } else if let Some(page) = &mut self.page {
+                let step = if input == GamepadInput::NextPage {
+                    1
+                } else {
+                    -1
+                };
+                page.pane_tab = page.pane_tab.step(step);
+                cx.notify();
+            }
             return;
         }
         let state = Self::game_state(&game, cx);
@@ -857,12 +1193,113 @@ impl BigPictureView {
     }
 
     fn open_page(&mut self, id: GameId, cx: &mut Context<Self>) {
+        let b = irori_ui::backend(cx);
+        let defaults = models(cx).settings.read(cx).app.game.clone();
+        let initial_extras = page::PageExtras {
+            compat: None,
+            achievements: None,
+            hltb_main_hours: b.hltb_times().hours.get(&id.key()).copied(),
+            overrides_count: b
+                .settings
+                .cached_overrides(&id)
+                .map(|o| page::count_effective_overrides(&defaults, &o)),
+        };
+        let game = models(cx)
+            .library
+            .read(cx)
+            .snapshot
+            .get(&id)
+            .cloned()
+            .or_else(|| self.find_game(&id).cloned());
+        let load_task = Self::load_page_extras(id.clone(), game.clone(), cx);
         self.page = Some(GamePage {
             id,
             ix: 0,
             platform: None,
+            pane_tab: PagePaneTab::Overview,
+            extras: initial_extras,
+            _load_task: Some(load_task),
         });
+        if let Some(game) = game
+            && self.hero.as_ref().map(|h| h.id()) != Some(game.id())
+        {
+            self.hero_task = None;
+            self.hero_prev = self.hero.take();
+            self.hero = Some(game);
+            self.hero_gen += 1;
+        }
         self.after_focus_change(cx);
+    }
+
+    fn set_pane_tab(&mut self, tab: PagePaneTab, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(page) = &mut self.page {
+            page.pane_tab = tab;
+        }
+        self.focus.focus(window, cx);
+        cx.notify();
+    }
+
+    fn refresh_page_overrides(&mut self, cx: &mut Context<Self>) {
+        let Some(page) = &mut self.page else { return };
+        if let Some(overrides) = irori_ui::backend(cx).settings.cached_overrides(&page.id) {
+            let defaults = models(cx).settings.read(cx).app.game.clone();
+            page.extras.overrides_count =
+                Some(page::count_effective_overrides(&defaults, &overrides));
+        }
+    }
+
+    /// Load locally cached compat, achievements, HLTB, and per-game settings
+    /// overrides off the UI thread (zero network calls).
+    fn load_page_extras(
+        id: GameId,
+        game: Option<Arc<GameInfo>>,
+        cx: &mut Context<Self>,
+    ) -> Task<()> {
+        let b = irori_ui::backend(cx);
+        let defaults = models(cx).settings.read(cx).app.game.clone();
+        let (key, read_id) = (id.key(), id.clone());
+        let read_task = irori_ui::run(cx, async move {
+            let compat = match game.as_ref() {
+                Some(g) => b
+                    .cached_compat(g)
+                    .await
+                    .flatten()
+                    .map(|c| page::CachedCompat {
+                        protondb: c
+                            .protondb
+                            .map(|t| t.label())
+                            .filter(|l| !matches!(*l, "Pending" | "Unknown")),
+                        steam_deck: c.steam_deck.map(|d| d.label()).filter(|l| *l != "Unknown"),
+                    }),
+                None => None,
+            };
+            let achievements = b.achievement_index().await.games.get(&key).cloned();
+            let b_set = b.clone();
+            let overrides_count = b
+                .spawn_blocking(move || b_set.settings.overrides(&read_id))
+                .await
+                .ok()
+                .map(|o| page::count_effective_overrides(&defaults, &o));
+            let hltb_main_hours = b.hltb_times().hours.get(&key).copied();
+            Ok(page::PageExtras {
+                compat,
+                achievements,
+                hltb_main_hours,
+                overrides_count,
+            })
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(extras) = read_task.await {
+                let _ = this.update(cx, |this, cx| {
+                    if let Some(page) = &mut this.page
+                        && page.id == id
+                    {
+                        page.extras = extras;
+                        cx.notify();
+                    }
+                });
+            }
+        })
     }
 
     /// Alt on a cover: the focused game's main command without opening its
@@ -999,7 +1436,6 @@ impl BigPictureView {
             | PageRow::Hidden => self.change_value(row, &game, true, cx),
             PageRow::LogFilter => self.open_log_filter(window, cx),
             PageRow::Settings => self.open_game_settings(game.id(), window, cx),
-            PageRow::Playtime => {}
         }
     }
 
@@ -1129,33 +1565,6 @@ impl BigPictureView {
     }
 }
 
-impl BigPictureView {
-    fn render_empty(&self, c: Colors, cx: &mut Context<Self>) -> impl IntoElement {
-        use gpui_kit::assets::IconName;
-        use gpui_kit::component::Sizable as _;
-        use gpui_kit::component::button::Button;
-        use irori_ui::components::EmptyState;
-        let refreshing = models(cx).library.read(cx).refreshing;
-        div().size_full().text_color(c.foreground).child(
-            EmptyState::new(
-                IconName::Gamepad2,
-                if refreshing {
-                    t("bigpicture.empty.loading")
-                } else {
-                    t("bigpicture.empty.title")
-                },
-            )
-            .description(t("bigpicture.empty.description"))
-            .action(
-                Button::new("bp-empty-exit")
-                    .large()
-                    .label(t("bigpicture.exit"))
-                    .on_click(|_, _, cx| crate::exit_big_picture(cx)),
-            ),
-        )
-    }
-}
-
 impl Focusable for BigPictureView {
     fn focus_handle(&self, _: &App) -> FocusHandle {
         self.focus.clone()
@@ -1164,6 +1573,11 @@ impl Focusable for BigPictureView {
 
 impl Render for BigPictureView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.language.changed() {
+            self.library.search.update(cx, |s, cx| {
+                s.set_placeholder(t("bigpicture.search.placeholder"), window, cx);
+            });
+        }
         let c = Colors::of(cx, self.look.theme());
         let metrics = self.metrics(window);
         let font = self.look.theme().font.family(&cx.theme().mono_font_family);
@@ -1179,8 +1593,10 @@ impl Render for BigPictureView {
             // The page under them closed (its game went away).
             self.settings = None;
         }
-        let content = if empty {
-            self.render_empty(c, cx).into_any_element()
+        let content = if let Some(welcome) = self.render_welcome(c, metrics, cx) {
+            welcome
+        } else if empty {
+            self.render_empty_screen(c, metrics, cx)
         } else if self.page.is_some() {
             self.render_page(c, metrics, window, cx)
         } else {
@@ -1244,6 +1660,9 @@ impl Render for BigPictureView {
                     .on_action(cx.listener(|this, _: &gamepad::Alt, w, cx| {
                         this.on_input(GamepadInput::Alt, w, cx)
                     }))
+                    .on_action(cx.listener(|this, _: &gamepad::Search, w, cx| {
+                        this.on_input(GamepadInput::Search, w, cx)
+                    }))
                     .on_action(cx.listener(|this, _: &gamepad::Menu, w, cx| {
                         this.on_input(GamepadInput::Menu, w, cx)
                     }))
@@ -1256,6 +1675,13 @@ impl Render for BigPictureView {
                     .on_action(cx.listener(|this, _: &gamepad::Guide, w, cx| {
                         this.on_input(GamepadInput::Guide, w, cx)
                     }))
+                    .capture_key_down(|event, _, _| {
+                        if !gamepad::is_synthesizing()
+                            && !event.keystroke.key.eq_ignore_ascii_case("f24")
+                        {
+                            gamepad::set_last_input_source(gamepad::InputSource::Keyboard);
+                        }
+                    })
                     .on_scroll_wheel(
                         cx.listener(|this, e: &ScrollWheelEvent, w, cx| this.on_wheel(e, w, cx)),
                     )
@@ -1277,10 +1703,14 @@ impl Render for BigPictureView {
                     })
                     .when_some(self.render_overlay(c, metrics, cx), |d, overlay| {
                         d.child(overlay)
-                    }),
+                    })
+                    .when_some(self.render_osk(c, metrics, cx), |d, osk| d.child(osk)),
             )
             .when(self.library.searching, |d| {
                 d.child(self.render_search(c, metrics, cx))
+            })
+            .when(self.home_search.searching, |d| {
+                d.child(self.render_home_search(c, metrics, cx))
             })
             .when(self.log_filter.editing, |d| {
                 d.child(self.render_log_filter(c, metrics, cx))

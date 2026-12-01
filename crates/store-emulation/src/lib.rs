@@ -16,6 +16,7 @@
 //! RetroArch core on the way, checks the system's BIOS files and hands back
 //! the emulator's command for the services layer to run like any game.
 
+pub mod exo;
 pub mod launchbox;
 mod names;
 pub mod retro;
@@ -86,6 +87,7 @@ pub struct EmulationStore {
     library_file: PathBuf,
     cache_file: PathBuf,
     playlists: PathBuf,
+    exo_launch: PathBuf,
     state: RwLock<State>,
     /// One scan at a time.
     scan_lock: tokio::sync::Mutex<()>,
@@ -139,6 +141,7 @@ impl EmulationStore {
             library_file: config_dir.join("library.json"),
             cache_file: cache_dir.join("scan-cache.json"),
             playlists: cache_dir.join("playlists"),
+            exo_launch: cache_dir.join("exo-launch"),
             state: RwLock::new(State::default()),
             scan_lock: tokio::sync::Mutex::new(()),
             scanning: AtomicBool::new(false),
@@ -240,6 +243,7 @@ impl EmulationStore {
             size: if meta.is_file() { meta.len() } else { 0 },
             stem,
             root: path.parent().map(Path::to_path_buf).unwrap_or_default(),
+            exo: None,
         };
         let id = irori_core::GameId::new(Runner::Emulation, entry.app_name.as_str());
         let (entries, mut added, mut removed) = {
@@ -489,7 +493,13 @@ impl EmulationStore {
                 }
             };
         for folder in &folders {
-            if let Err(e) = watcher.watch(folder, RecursiveMode::Recursive) {
+            if exo::is_exo_root(folder) {
+                for dir in exo::watch_dirs(folder) {
+                    if let Err(e) = watcher.watch(&dir, RecursiveMode::NonRecursive) {
+                        tracing::warn!("watching {}: {e}", dir.display());
+                    }
+                }
+            } else if let Err(e) = watcher.watch(folder, RecursiveMode::Recursive) {
                 tracing::warn!("watching {}: {e}", folder.display());
             }
         }
@@ -543,12 +553,56 @@ fn ranked(game: &launchbox::LaunchBoxGame, tags: &[String]) -> launchbox::Launch
     }
 }
 
+/// Which art slot fits a ROM box's aspect ratio.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CoverSlot {
+    /// Tall portrait cover (`width / height < 0.85`).
+    Cover,
+    /// Square or near-square case (`0.85 <= width / height < 1.33`).
+    Square,
+    /// Landscape horizontal box (`width / height >= 1.33`, such as US SNES/N64).
+    Wide,
+}
+
+/// Classify a box image's dimensions into a library art slot.
+pub fn cover_slot_for_dimensions(width: u32, height: u32) -> CoverSlot {
+    if height == 0 {
+        return CoverSlot::Cover;
+    }
+    let ratio = width as f32 / height as f32;
+    if ratio < 0.85 {
+        CoverSlot::Cover
+    } else if ratio < 1.33 {
+        CoverSlot::Square
+    } else {
+        CoverSlot::Wide
+    }
+}
+
+/// Read the cached original file's header (without network traffic) to
+/// classify a ROM cover by its real dimensions.
+fn cached_cover_slot(url: &str) -> Option<CoverSlot> {
+    use std::io::Read as _;
+    let path = Paths::get().art_original(url);
+    let file = std::fs::File::open(path).ok()?;
+    let mut head = Vec::new();
+    file.take(irori_extras::image_size::HEADER_BYTES as u64)
+        .read_to_end(&mut head)
+        .ok()?;
+    let (w, h) = irori_extras::image_size::from_header(&head)?;
+    Some(cover_slot_for_dimensions(w, h))
+}
+
 /// What the library shows for an entry; `cover` is LaunchBox's box, when
 /// its database has the game.
 fn game_info(e: &RomEntry, cover: Option<String>) -> GameInfo {
     let native = HostPlatform::current().native();
-    // ScummVM games are their folder; everything else is a file in one.
-    let install_dir = if e.system == "scummvm" {
+    let exo = e.exo.as_ref();
+    // ScummVM games are their folder; eXo games live in `exo.game_dir`;
+    // everything else is a file in one.
+    let install_dir = if let Some(exo) = exo {
+        exo.game_dir.clone()
+    } else if e.system == "scummvm" {
         e.path.clone()
     } else {
         e.discs
@@ -559,17 +613,45 @@ fn game_info(e: &RomEntry, cover: Option<String>) -> GameInfo {
             .unwrap_or_default()
     };
     let system = systems::get(&e.system);
+    let local_cover = exo
+        .and_then(|x| x.local_cover.as_deref())
+        .map(exo::media::path_to_file_url);
+    let is_installed = exo.is_none_or(|x| x.installed);
+    let installable = exo.is_some_and(|x| x.archive_path.is_some());
+    let box_art = local_cover.or(cover).or_else(|| {
+        system
+            .filter(|s| !s.libretro.is_empty())
+            .and_then(|s| thumbnail_url(&s.libretro, &e.stem))
+    });
+    let slot = box_art
+        .as_deref()
+        .and_then(cached_cover_slot)
+        .unwrap_or(CoverSlot::Cover);
+    let (art_cover, art_square, art_wide) = match slot {
+        CoverSlot::Cover => (box_art, None, None),
+        CoverSlot::Square => (None, box_art, None),
+        CoverSlot::Wide => (None, None, box_art),
+    };
     GameInfo {
         runner: Some(Runner::Emulation),
         app_name: e.app_name.clone(),
         title: e.title.clone(),
-        art_cover: cover.or_else(|| {
-            system
-                .filter(|s| !s.libretro.is_empty())
-                .and_then(|s| thumbnail_url(&s.libretro, &e.stem))
-        }),
-        is_installed: true,
-        install: Some(InstalledInfo {
+        developer: exo.and_then(|x| x.developer.clone()),
+        publisher: exo.and_then(|x| x.publisher.clone()),
+        description: exo.and_then(|x| x.notes.clone()),
+        genres: exo.map(|x| x.genres.clone()).unwrap_or_default(),
+        release_date: exo.and_then(|x| x.release_date.clone()),
+        art_cover,
+        art_square,
+        art_wide,
+        art_logo: exo
+            .and_then(|x| x.local_logo.as_deref())
+            .map(exo::media::path_to_file_url),
+        art_background: exo
+            .and_then(|x| x.local_background.as_deref())
+            .map(exo::media::path_to_file_url),
+        is_installed,
+        install: is_installed.then(|| InstalledInfo {
             install_path: install_dir.display().to_string(),
             executable: e.path.display().to_string(),
             install_size: String::new(),
@@ -577,7 +659,7 @@ fn game_info(e: &RomEntry, cover: Option<String>) -> GameInfo {
             platform: native,
             ..Default::default()
         }),
-        installable: false,
+        installable,
         can_run_offline: true,
         is_linux_native: native == InstallPlatform::Linux,
         is_mac_native: native == InstallPlatform::Mac,
@@ -713,18 +795,52 @@ impl Store for EmulationStore {
         let entry = self
             .entry(app_name)
             .context("This game is not in the library")?;
-        // The page shows the system; ROM files carry nothing more.
-        let _ = entry;
+        if let Some(exo) = entry.exo {
+            return Ok(ExtraInfo {
+                description: exo.notes,
+                release_date: exo.release_date,
+                genres: exo.genres,
+                developers: exo.developer.into_iter().collect(),
+                screenshots: exo
+                    .local_screenshots
+                    .iter()
+                    .map(|p| exo::media::path_to_file_url(p))
+                    .collect(),
+                details_from: Some(exo.collection.id().to_string()),
+                ..Default::default()
+            });
+        }
         Ok(ExtraInfo::default())
     }
 
     async fn install_info(
         &self,
-        _app_name: &str,
-        _platform: InstallPlatform,
+        app_name: &str,
+        platform: InstallPlatform,
         _query: &InstallInfoQuery,
     ) -> Result<InstallInfo> {
-        bail!(NOT_INSTALLABLE)
+        let entry = self
+            .entry(app_name)
+            .context("This game is not in the library")?;
+        let Some(exo) = entry.exo else {
+            bail!(NOT_INSTALLABLE);
+        };
+        let Some(zip_path) = exo.archive_path else {
+            bail!(NOT_INSTALLABLE);
+        };
+        let disk_size =
+            tokio::task::spawn_blocking(move || exo::extract::archive_uncompressed_size(&zip_path))
+                .await
+                .context("inspecting eXo archive stopped")??;
+        Ok(InstallInfo {
+            app_name: entry.app_name,
+            title: entry.title,
+            platform,
+            download_size: 0,
+            disk_size,
+            is_native: true,
+            ..Default::default()
+        })
     }
 
     async fn updatable_games(&self) -> Result<Vec<String>> {
@@ -733,11 +849,49 @@ impl Store for EmulationStore {
 
     async fn install(
         &self,
-        _app_name: &str,
+        app_name: &str,
         _request: &InstallRequest,
-        _ctx: OpContext,
+        ctx: OpContext,
     ) -> Result<Outcome> {
-        Ok(Outcome::Error(NOT_INSTALLABLE.into()))
+        let Some(entry) = self.entry(app_name) else {
+            return Ok(Outcome::Error("This game is not in the library".into()));
+        };
+        let Some(exo) = entry.exo else {
+            return Ok(Outcome::Error(NOT_INSTALLABLE.into()));
+        };
+        if exo.archive_path.is_none() {
+            return Ok(Outcome::Error(NOT_INSTALLABLE.into()));
+        }
+        let exo_for_extract = exo.clone();
+        let outcome = tokio::task::spawn_blocking(move || {
+            exo::extract::extract_local_archive(&exo_for_extract, &ctx)
+        })
+        .await
+        .context("extracting eXo archive stopped")??;
+        if outcome != Outcome::Done {
+            return Ok(outcome);
+        }
+        let (mut entries, mut added, removed) = {
+            let s = self.state.read();
+            (s.entries.clone(), s.added.clone(), s.removed.clone())
+        };
+        for list in [&mut entries, &mut added] {
+            for e in list.iter_mut().filter(|e| e.app_name == app_name) {
+                if let Some(meta) = e.exo.as_mut() {
+                    meta.installed = true;
+                    if meta.collection == exo::ExoCollectionKind::ExoScummVm {
+                        e.path = meta.game_dir.clone();
+                    } else if let Some(conf) = &meta.conf_path {
+                        e.path = conf.clone();
+                    } else {
+                        e.path = meta.game_dir.clone();
+                    }
+                }
+            }
+        }
+        self.publish(entries, added, removed);
+        self.save().await?;
+        Ok(Outcome::Done)
     }
 
     async fn update(
@@ -753,12 +907,45 @@ impl Store for EmulationStore {
         Ok(Outcome::Error(NOT_INSTALLABLE.into()))
     }
 
-    /// Remove the game from the library. Its files are never deleted, and a
-    /// rescan doesn't add it back.
-    async fn uninstall(&self, app_name: &str, _args: RemoveArgs) -> Result<()> {
+    /// Remove a game from the library (without touching user ROM files), or for
+    /// an extracted eXo game backed by a local `.zip` archive, remove only its
+    /// extracted folder when `args.delete_files` is set while preserving the
+    /// archive so it can be re-extracted later.
+    async fn uninstall(&self, app_name: &str, args: RemoveArgs) -> Result<()> {
         let entry = self
             .entry(app_name)
             .context("This game is not in the library")?;
+        if args.delete_files
+            && let Some(exo) = entry.exo.as_ref()
+            && exo.installed
+            && exo.archive_path.is_some()
+        {
+            let exo_clone = exo.clone();
+            let app = (self.settings)();
+            tokio::task::spawn_blocking(move || {
+                exo::extract::remove_extracted_game(&exo_clone, &app)
+            })
+            .await
+            .context("removing extracted eXo game stopped")??;
+            let (mut entries, mut added, removed) = {
+                let s = self.state.read();
+                (s.entries.clone(), s.added.clone(), s.removed.clone())
+            };
+            for list in [&mut entries, &mut added] {
+                for e in list.iter_mut().filter(|e| e.app_name == app_name) {
+                    if let Some(meta) = e.exo.as_mut() {
+                        meta.installed = false;
+                        if let Some(zip) = &meta.archive_path
+                            && meta.collection == exo::ExoCollectionKind::ExoScummVm
+                        {
+                            e.path = zip.clone();
+                        }
+                    }
+                }
+            }
+            self.publish(entries, added, removed);
+            return self.save().await;
+        }
         let (entries, mut added, mut removed) = {
             let s = self.state.read();
             (s.entries.clone(), s.added.clone(), s.removed.clone())
@@ -791,8 +978,13 @@ impl Store for EmulationStore {
         let Some(entry) = self.entry(app_name) else {
             return false;
         };
+        let target = match &entry.exo {
+            Some(exo) if !exo.installed => return false,
+            Some(exo) => &exo.game_dir,
+            None => &entry.path,
+        };
         matches!(
-            tokio::time::timeout(AVAILABILITY_TIMEOUT, tokio::fs::try_exists(&entry.path)).await,
+            tokio::time::timeout(AVAILABILITY_TIMEOUT, tokio::fs::try_exists(target)).await,
             Ok(Ok(true))
         )
     }
@@ -806,9 +998,34 @@ impl Store for EmulationStore {
         let entry = self
             .entry(app_name)
             .context("This game is not in the library")?;
+        let settings = request.settings.clone();
+        if let Some(exo) = entry.exo.as_ref() {
+            if !exo.installed {
+                bail!(
+                    "This eXo game archive has not been extracted yet. Choose Install to unpack the local archive."
+                );
+            }
+            if settings.exo_use_native_script {
+                let exo_clone = exo.clone();
+                let command = tokio::task::spawn_blocking(move || {
+                    exo::conf::native_script_command(&exo_clone)
+                })
+                .await
+                .context("preparing eXo launch script stopped")??;
+                let env = &request.environment;
+                let command = command
+                    .envs(env.env.clone())
+                    .env_removes(env.env_remove.clone())
+                    .args(request.extra_args.clone());
+                return Ok(LaunchPlan {
+                    command: command.wrapped(&env.wrappers),
+                    track_wineserver: false,
+                    watch: None,
+                });
+            }
+        }
         let system = systems::get(&entry.system)
             .with_context(|| format!("Irori does not know the system {}", entry.system))?;
-        let settings = request.settings.clone();
 
         // Checked first: no emulator download helps a game without its BIOS.
         let app = (self.settings)();
@@ -932,17 +1149,55 @@ impl Store for EmulationStore {
         }
 
         let is_flatpak = installation.origin == Origin::Flatpak;
+        let exo_meta = entry.exo.clone();
+        let exo_launch_dir = self.exo_launch.clone();
+        let app_key = entry.app_name.clone();
         let first_time_hotkey = tokio::task::spawn_blocking(move || -> Result<_> {
             let values = m.option_values(&values_set);
-            let command = irori_engines::launch::command(&LaunchInput {
+            let mut effective_game = game;
+            let mut exo_cwd: Option<PathBuf> = None;
+            let mut exo_flatpak_root: Option<PathBuf> = None;
+            let mut exo_scummvm_platform: Option<&'static str> = None;
+
+            if let Some(exo) = exo_meta.as_ref() {
+                exo_flatpak_root = Some(exo.exo_root.clone());
+                match m.kind {
+                    EngineKind::Dosbox => {
+                        let conf = exo::conf::prepare_dosbox_conf(
+                            exo,
+                            &exo_launch_dir,
+                            &app_key,
+                            &values,
+                        )?;
+                        effective_game.path = conf;
+                        exo_cwd = Some(exo::conf::exo_host_base(exo));
+                    }
+                    EngineKind::Scummvm => {
+                        effective_game.path = exo.game_dir.clone();
+                        exo_scummvm_platform = exo::scummvm::detect_platform_code(&exo.config_dir);
+                    }
+                    _ => {}
+                }
+            }
+
+            let mut command = irori_engines::launch::command(&LaunchInput {
                 manifest: &m,
                 installation: &installation,
-                game: &game,
+                game: &effective_game,
                 core: core.as_deref(),
                 values: &values,
                 bios: &index,
                 own_settings,
             })?;
+            if let Some(platform) = exo_scummvm_platform {
+                exo::scummvm::inject_platform_arg(&mut command, platform);
+            }
+            if let Some(cwd) = exo_cwd {
+                command.cwd = Some(cwd);
+            }
+            if is_flatpak && let Some(root) = exo_flatpak_root {
+                inject_flatpak_filesystem(&mut command, &root);
+            }
             let first = irori_engines::state::update(|s| s.hotkey_shown.insert(m.id.clone()))
                 .unwrap_or(false);
             Ok((command, first))
@@ -986,6 +1241,28 @@ impl Store for EmulationStore {
 
 fn is_flatpak_hud_var(key: &str) -> bool {
     key.starts_with("MANGOHUD") || key == "DISABLE_MANGOHUD"
+}
+
+/// Grant a Flatpak emulator access to an extra host directory (such as an eXo
+/// collection root referenced by a generated launch `.conf` under cache).
+fn inject_flatpak_filesystem(command: &mut irori_core::process::CommandSpec, dir: &Path) {
+    let is_flatpak = command
+        .program
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n == "flatpak");
+    let is_run = command
+        .args
+        .first()
+        .and_then(|a| a.to_str())
+        .is_some_and(|a| a == "run");
+    if !is_flatpak || !is_run || dir.as_os_str().is_empty() {
+        return;
+    }
+    let flag = std::ffi::OsString::from(format!("--filesystem={}", dir.display()));
+    if !command.args.contains(&flag) {
+        command.args.insert(1, flag);
+    }
 }
 
 fn is_mangohud_wrapper(wrapper: &[String]) -> bool {
@@ -1091,7 +1368,7 @@ mod flatpak_hud_tests {
         env.env_remove.push("MANGOHUD_CONFIG".into());
         env.env_remove.push("DISABLE_MANGOHUD".into());
         env.wrappers = vec![
-            vec!["/usr/bin/mangohud".into()],
+            vec!["/usr/bin/mangohud".into(), "--dlsym".into()],
             vec!["/usr/bin/gamemoderun".into()],
         ];
 
@@ -1151,6 +1428,17 @@ mod flatpak_hud_tests {
         assert!(run_idx < cfg_idx && cfg_idx < app_idx);
         assert!(run_idx < presets_idx && presets_idx < app_idx);
         assert!(run_idx < unset_idx && unset_idx < app_idx);
+    }
+
+    #[test]
+    fn classifies_rom_cover_slots_by_aspect_ratio() {
+        assert_eq!(cover_slot_for_dimensions(600, 900), CoverSlot::Cover);
+        assert_eq!(cover_slot_for_dimensions(840, 1000), CoverSlot::Cover);
+        assert_eq!(cover_slot_for_dimensions(1000, 1000), CoverSlot::Square);
+        assert_eq!(cover_slot_for_dimensions(1200, 1000), CoverSlot::Square);
+        assert_eq!(cover_slot_for_dimensions(1330, 1000), CoverSlot::Wide);
+        assert_eq!(cover_slot_for_dimensions(2100, 1500), CoverSlot::Wide);
+        assert_eq!(cover_slot_for_dimensions(100, 0), CoverSlot::Cover);
     }
 }
 

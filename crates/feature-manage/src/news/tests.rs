@@ -1,0 +1,394 @@
+use std::collections::HashSet;
+
+use irori_core::{GameId, Runner};
+use irori_services::{FeedArticle, GameNewsEntry, NewsKind, SteamNewsItem, StoreReleaseItem};
+
+use super::gaming_news::{
+    GAMING_INITIAL_PAGE, GAMING_PAGE_STEP, GamingNewsState, filter_articles, next_page_count,
+    should_load_more,
+};
+use super::my_games::{TimeBucket, filter_entries, group_rows};
+use super::releases::{PlatformFilter, filter_releases};
+use super::{MAX_NEWS_IMAGE_CACHE, NEWS_IMAGE_CACHE_CAPACITY, image_cache_capacity_for};
+
+fn sample_entry(
+    game: &str,
+    app_id: u32,
+    gid: &str,
+    title: &str,
+    date: u64,
+    kind: NewsKind,
+) -> GameNewsEntry {
+    GameNewsEntry {
+        game_id: GameId::new(Runner::Steam, app_id.to_string()),
+        title: game.to_string(),
+        store: Runner::Steam,
+        via_steam: false,
+        app_id,
+        is_installed: true,
+        item: SteamNewsItem {
+            gid: gid.to_string(),
+            title: title.to_string(),
+            url: format!("https://store.steampowered.com/news/app/{app_id}/view/{gid}"),
+            author: "Dev".to_string(),
+            contents: "Body".to_string(),
+            feedlabel: "Community Announcements".to_string(),
+            feedname: "steam_community_announcements".to_string(),
+            appid: app_id,
+            is_external_url: false,
+            tags: Vec::new(),
+            date,
+            kind,
+        },
+    }
+}
+
+#[test]
+fn time_bucket_classifies_today_yesterday_week_and_earlier() {
+    let now = 1_760_000_000_u64;
+    assert_eq!(
+        TimeBucket::from_timestamps(now - 300, now),
+        TimeBucket::Today
+    );
+    assert_eq!(
+        TimeBucket::from_timestamps(now - 90_000, now),
+        TimeBucket::Yesterday
+    );
+    assert_eq!(
+        TimeBucket::from_timestamps(now - 3 * 86_400, now),
+        TimeBucket::ThisWeek
+    );
+    assert_eq!(
+        TimeBucket::from_timestamps(now - 10 * 86_400, now),
+        TimeBucket::Earlier
+    );
+}
+
+#[test]
+fn filter_entries_matches_kind_promos_and_case_insensitive_query() {
+    let entries = vec![
+        sample_entry(
+            "Hades II",
+            1145350,
+            "1",
+            "Patch 1.2 Notes",
+            1000,
+            NewsKind::PatchNotes,
+        ),
+        sample_entry(
+            "Hades II",
+            1145350,
+            "2",
+            "Developer Diary",
+            900,
+            NewsKind::News,
+        ),
+        sample_entry(
+            "Cyberpunk 2077",
+            1091500,
+            "3",
+            "Hotfix 2.21",
+            800,
+            NewsKind::PatchNotes,
+        ),
+        sample_entry(
+            "Hades II",
+            1145350,
+            "4",
+            "Steam Autumn Sale 50% Off",
+            700,
+            NewsKind::Promo,
+        ),
+    ];
+
+    assert_eq!(filter_entries(&entries, None, false, ""), vec![0, 1, 2, 3]);
+    assert_eq!(filter_entries(&entries, None, true, ""), vec![0, 1, 2]);
+    assert_eq!(
+        filter_entries(&entries, Some(NewsKind::PatchNotes), true, ""),
+        vec![0, 2]
+    );
+    assert_eq!(
+        filter_entries(&entries, Some(NewsKind::News), false, "hades"),
+        vec![1]
+    );
+    assert_eq!(filter_entries(&entries, None, false, "hotfix"), vec![2]);
+}
+
+#[test]
+fn group_rows_collapses_consecutive_hotfixes_and_expands() {
+    let now = 1_760_000_000_u64;
+    let entries = vec![
+        sample_entry(
+            "Hades II",
+            1145350,
+            "g3",
+            "Hotfix 3",
+            now - 60,
+            NewsKind::PatchNotes,
+        ),
+        sample_entry(
+            "Hades II",
+            1145350,
+            "g2",
+            "Hotfix 2",
+            now - 120,
+            NewsKind::PatchNotes,
+        ),
+        sample_entry(
+            "Hades II",
+            1145350,
+            "g1",
+            "Hotfix 1",
+            now - 180,
+            NewsKind::PatchNotes,
+        ),
+        sample_entry(
+            "Cyberpunk 2077",
+            1091500,
+            "c1",
+            "Patch 2.2",
+            now - 240,
+            NewsKind::PatchNotes,
+        ),
+        sample_entry(
+            "Hades II",
+            1145350,
+            "g0",
+            "Older post",
+            now - 300,
+            NewsKind::News,
+        ),
+    ];
+    let filtered: Vec<usize> = (0..entries.len()).collect();
+    let mut expanded = HashSet::new();
+
+    let rows = group_rows(&entries, &filtered, now, &expanded);
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[0].entry_idx, 0);
+    assert_eq!(rows[0].collapsed_siblings, vec![1, 2]);
+    assert!(!rows[0].expanded);
+    assert_eq!(rows[1].entry_idx, 3);
+    assert!(rows[1].collapsed_siblings.is_empty());
+    // Non-consecutive Hades II post after Cyberpunk stays its own row.
+    assert_eq!(rows[2].entry_idx, 4);
+    assert!(rows[2].collapsed_siblings.is_empty());
+
+    expanded.insert(rows[0].group_key.clone());
+    let rows_expanded = group_rows(&entries, &filtered, now, &expanded);
+    assert!(rows_expanded[0].expanded);
+}
+
+#[test]
+fn filter_articles_matches_source_and_query() {
+    let articles = vec![
+        FeedArticle {
+            id: "1".into(),
+            source_id: "rps".into(),
+            source_name: "Rock Paper Shotgun".into(),
+            title: "Baldur's Gate 3 mod tools".into(),
+            summary: "Larian releases official toolkit".into(),
+            ..Default::default()
+        },
+        FeedArticle {
+            id: "2".into(),
+            source_id: "gamingonlinux".into(),
+            source_name: "GamingOnLinux".into(),
+            title: "Proton 10 benchmark".into(),
+            summary: "Vulkan improvements on SteamOS".into(),
+            ..Default::default()
+        },
+    ];
+    assert_eq!(filter_articles(&articles, None, ""), vec![0, 1]);
+    assert_eq!(filter_articles(&articles, Some("rps"), ""), vec![0]);
+    assert_eq!(filter_articles(&articles, None, "steamos"), vec![1]);
+}
+
+#[test]
+fn filter_releases_matches_platform_genre_and_query() {
+    let items = vec![
+        StoreReleaseItem {
+            appid: 1,
+            name: "Starlight Tactics".into(),
+            developer: "Moon Dev".into(),
+            windows: true,
+            linux: true,
+            genres: vec!["Strategy".into(), "Indie".into()],
+            ..Default::default()
+        },
+        StoreReleaseItem {
+            appid: 2,
+            name: "Neon Drift".into(),
+            developer: "Turbo".into(),
+            windows: true,
+            linux: false,
+            genres: vec!["Racing".into()],
+            ..Default::default()
+        },
+    ];
+    assert_eq!(
+        filter_releases(&items, PlatformFilter::All, None, ""),
+        vec![0, 1]
+    );
+    assert_eq!(
+        filter_releases(&items, PlatformFilter::Linux, None, ""),
+        vec![0]
+    );
+    assert_eq!(
+        filter_releases(&items, PlatformFilter::All, Some("racing"), ""),
+        vec![1]
+    );
+    assert_eq!(
+        filter_releases(&items, PlatformFilter::All, None, "moon"),
+        vec![0]
+    );
+}
+
+#[test]
+fn calendar_week_buckets_releases_by_day_and_deduplicates_appids() {
+    use chrono::NaiveDate;
+
+    use super::releases::{build_calendar_week, monday_of_week};
+
+    // Wednesday 2026-11-25 -> Monday of week is 2026-11-23.
+    let today = NaiveDate::from_ymd_opt(2026, 11, 25).unwrap();
+    assert_eq!(
+        monday_of_week(today),
+        NaiveDate::from_ymd_opt(2026, 11, 23).unwrap()
+    );
+
+    let mon_ts = NaiveDate::from_ymd_opt(2026, 11, 23)
+        .unwrap()
+        .and_hms_opt(17, 0, 0)
+        .unwrap()
+        .and_utc()
+        .timestamp() as u64;
+    let wed_ts = today.and_hms_opt(17, 0, 0).unwrap().and_utc().timestamp() as u64;
+    let next_week_ts = NaiveDate::from_ymd_opt(2026, 12, 2)
+        .unwrap()
+        .and_hms_opt(17, 0, 0)
+        .unwrap()
+        .and_utc()
+        .timestamp() as u64;
+
+    let a = StoreReleaseItem {
+        appid: 100,
+        name: "Monday Game".into(),
+        release_date: Some(mon_ts),
+        ..Default::default()
+    };
+    let a_dup = a.clone();
+    let b = StoreReleaseItem {
+        appid: 200,
+        name: "Wednesday Game".into(),
+        release_date: Some(wed_ts),
+        ..Default::default()
+    };
+    let c = StoreReleaseItem {
+        appid: 300,
+        name: "Next Week Game".into(),
+        release_date: Some(next_week_ts),
+        ..Default::default()
+    };
+    let refs = vec![&a, &a_dup, &b, &c];
+
+    let this_week = build_calendar_week(&refs, today, 0);
+    assert_eq!(this_week.len(), 7);
+    assert_eq!(this_week[0].items.len(), 1);
+    assert_eq!(this_week[0].items[0].appid, 100);
+    assert!(!this_week[0].is_today);
+    assert!(this_week[2].is_today);
+    assert_eq!(this_week[2].items.len(), 1);
+    assert_eq!(this_week[2].items[0].appid, 200);
+
+    let next_week = build_calendar_week(&refs, today, 1);
+    assert_eq!(next_week[2].items.len(), 1);
+    assert_eq!(next_week[2].items[0].appid, 300);
+}
+
+#[test]
+fn search_days_groups_matches_chronologically_across_weeks_and_deduplicates() {
+    use chrono::NaiveDate;
+
+    use super::releases::build_search_days;
+
+    let today = NaiveDate::from_ymd_opt(2026, 11, 30).unwrap();
+    let ts = |y, m, d| {
+        NaiveDate::from_ymd_opt(y, m, d)
+            .unwrap()
+            .and_hms_opt(17, 0, 0)
+            .unwrap()
+            .and_utc()
+            .timestamp() as u64
+    };
+    let poe2 = StoreReleaseItem {
+        appid: 2694490,
+        name: "Path of Exile 2".into(),
+        release_date: Some(ts(2026, 12, 11)),
+        is_full_release: true,
+        ..Default::default()
+    };
+    let dow4 = StoreReleaseItem {
+        appid: 2272360,
+        name: "Warhammer 40,000: Dawn of War IV".into(),
+        release_date: Some(ts(2026, 12, 3)),
+        ..Default::default()
+    };
+    let hunger = StoreReleaseItem {
+        appid: 1752080,
+        name: "HUNGER".into(),
+        release_date: Some(ts(2026, 12, 3)),
+        ..Default::default()
+    };
+    let poe2_dup = poe2.clone();
+
+    let refs = vec![&poe2, &dow4, &hunger, &poe2_dup];
+    let days = build_search_days(&refs, today);
+
+    assert_eq!(days.len(), 2);
+    assert_eq!(days[0].date, NaiveDate::from_ymd_opt(2026, 12, 3).unwrap());
+    assert_eq!(days[0].items.len(), 2);
+    assert_eq!(days[0].items[0].appid, 2272360);
+    assert_eq!(days[0].items[1].appid, 1752080);
+
+    assert_eq!(days[1].date, NaiveDate::from_ymd_opt(2026, 12, 11).unwrap());
+    assert_eq!(days[1].items.len(), 1);
+    assert_eq!(days[1].items[0].appid, 2694490);
+    assert!(days[1].items[0].is_full_release);
+}
+
+#[test]
+fn gaming_news_pagination_starts_at_20_and_steps_by_12() {
+    let state = GamingNewsState::default();
+    assert_eq!(state.visible_count, 20);
+    assert_eq!(GAMING_INITIAL_PAGE, 20);
+    assert_eq!(GAMING_PAGE_STEP, 12);
+
+    assert_eq!(next_page_count(20, 50), 32);
+    assert_eq!(next_page_count(32, 50), 44);
+    assert_eq!(next_page_count(44, 50), 50);
+    assert_eq!(next_page_count(50, 50), 50);
+    assert_eq!(next_page_count(20, 10), 20);
+}
+
+#[test]
+fn gaming_news_infinite_scroll_only_triggers_near_bottom() {
+    // Non-scrollable content never auto-loads.
+    assert!(!should_load_more(0.0, 0.0, 144.0));
+    // At top of a long list.
+    assert!(!should_load_more(0.0, 2000.0, 144.0));
+    // Still far from bottom.
+    assert!(!should_load_more(-1500.0, 2000.0, 144.0));
+    // Within threshold of bottom.
+    assert!(should_load_more(-1860.0, 2000.0, 144.0));
+    // Exactly at bottom.
+    assert!(should_load_more(-2000.0, 2000.0, 144.0));
+}
+
+#[test]
+fn news_image_cache_capacity_grows_above_64_for_all_sources_without_unbounded_growth() {
+    assert_eq!(image_cache_capacity_for(20), NEWS_IMAGE_CACHE_CAPACITY);
+    assert_eq!(image_cache_capacity_for(48), NEWS_IMAGE_CACHE_CAPACITY);
+    assert_eq!(image_cache_capacity_for(68), 84);
+    assert_eq!(image_cache_capacity_for(130), 146);
+    assert_eq!(image_cache_capacity_for(400), MAX_NEWS_IMAGE_CACHE);
+}

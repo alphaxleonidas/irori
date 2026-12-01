@@ -84,6 +84,8 @@ pub(super) struct Frame {
     pub(super) focus_rem: f32,
     pub(super) items: Rc<Vec<Item>>,
     pub(super) sizes: Rc<Vec<Size<Pixels>>>,
+    /// Sum of every item height in `sizes`, cached so toolbar clamping stays O(1).
+    pub(super) content_height: Pixels,
     key: Option<FrameKey>,
     /// The library lists one store's games, so store badges would all
     /// say the same.
@@ -110,6 +112,7 @@ impl Default for Frame {
             focus_rem: layouts::focus_column_rem(2, layouts::FOCUS_TILE_REM),
             items: Rc::default(),
             sizes: Rc::default(),
+            content_height: px(0.),
             one_store: false,
             key: None,
             toolbar_in_list: false,
@@ -130,13 +133,12 @@ impl LibraryView {
                 lib.categories.clone(),
             )
         };
-        let app = m.settings.read(cx).app.clone();
         let stores = {
             let accounts = m.accounts.read(cx);
             let with_games = self
                 .stores_with_games
                 .get(&snapshot, filter::stores_with_games);
-            filter::offered_stores(with_games, &|r| accounts.is_logged_in(r), &app.ui.stores)
+            filter::offered_stores(with_games, &|r| accounts.is_logged_in(r))
         };
         let filter = self.filters.read(cx).filter().clone();
         self.check_availability(&snapshot, cx);
@@ -191,6 +193,7 @@ impl LibraryView {
             && filter.hidden != HiddenMode::Only
             && self.layout != LibraryLayout::Focus
         {
+            let app = &m.settings.read(cx).app;
             self.top.get(
                 app.library_top_section,
                 app.max_recent_games as usize,
@@ -324,7 +327,7 @@ impl LibraryView {
                 }
             }
             let top_kind = top.as_ref().map(|(k, _)| *k);
-            let sizes = items
+            let sizes: Vec<Size<Pixels>> = items
                 .iter()
                 .map(|item| match item {
                     Item::Toolbar => size(width, toolbar_height),
@@ -334,8 +337,10 @@ impl LibraryView {
                     ),
                 })
                 .collect();
+            let content_height = sizes.iter().fold(px(0.), |sum, s| sum + s.height);
             self.frame.items = Rc::new(items);
             self.frame.sizes = Rc::new(sizes);
+            self.frame.content_height = content_height;
             self.frame.key = Some(key);
         }
         // Picks a filter or search now hides are dropped: bulk actions only
@@ -376,12 +381,13 @@ impl LibraryView {
             }
         }
 
-        // Continue-playing cards show art and a logo each.
-        let top_images = self
-            .frame
-            .top
-            .as_ref()
-            .map_or(0, |(_, games)| 2 * games.len());
+        // Continue-playing cards show art and a logo each; only the cards that
+        // fit the row are rendered.
+        let top_images = match &self.frame.top {
+            Some((TopKind::ContinuePlaying, _)) => 2 * self.frame.top_card_widths.len(),
+            Some((TopKind::Favourites, games)) => games.len(),
+            None => 0,
+        };
         let (per_row, row_rem) = match self.layout {
             LibraryLayout::Grid | LibraryLayout::Focus => (metrics.columns, metrics.row_rem),
             LibraryLayout::List => (1, metrics.list_row_rem),

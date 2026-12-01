@@ -9,9 +9,9 @@ use gpui_kit::component::notification::Notification;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme as _, Sizable as _, WindowExt as _, v_flex};
 use gpui_kit::{
-    AnyElement, AnyView, App, Div, ElementId, InteractiveElement as _, IntoElement as _,
-    ParentElement as _, Pixels, SharedString, StatefulInteractiveElement as _, Styled as _, Window,
-    canvas, div, px, rems,
+    AnyElement, AnyView, App, Div, ElementId, FocusHandle, InteractiveElement as _,
+    IntoElement as _, KeyDownEvent, ParentElement as _, Pixels, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Window, canvas, div, px, rems,
 };
 use irori_services::Backend;
 use irori_ui::backend;
@@ -140,6 +140,72 @@ pub(crate) fn card_grid_capped(
     cards: Vec<AnyElement>,
     window: &Window,
 ) -> Div {
+    card_grid_inner(width, min_card, max_columns, cards, true, window)
+}
+
+/// Like [`card_grid_capped`], but sizes each row to its own tallest card so a
+/// tall card in one row does not leave empty space in other rows.
+pub(crate) fn card_grid_natural_rows(
+    width: &Rc<Cell<Pixels>>,
+    min_card: f32,
+    max_columns: u16,
+    cards: Vec<AnyElement>,
+    window: &Window,
+) -> Div {
+    card_grid_inner(width, min_card, max_columns, cards, false, window)
+}
+
+/// Current column count for a card grid backed by `width`.
+pub(crate) fn card_grid_columns(
+    width: &Rc<Cell<Pixels>>,
+    min_card: f32,
+    max_columns: u16,
+    window: &Window,
+) -> usize {
+    let cap = max_columns.max(1);
+    let measured = width.get();
+    let cols = if measured > px(0.) {
+        card_columns(measured / window.rem_size(), min_card, cap)
+    } else {
+        DEFAULT_COLUMNS.min(cap)
+    };
+    usize::from(cols.max(1))
+}
+
+/// Attach 2D arrow-key focus navigation across `handles` laid out in `cols`
+/// columns. Leaves outer edges (such as `Left` on column 0) unhandled so
+/// [`irori_ui::focus_zones`] can jump to an adjacent column.
+pub(crate) fn with_grid_arrows(
+    el: Div,
+    handles: Vec<FocusHandle>,
+    cols: usize,
+    focus_first_child: bool,
+) -> Div {
+    el.on_key_down(move |event: &KeyDownEvent, window, cx| {
+        if event.keystroke.modifiers.modified() {
+            return;
+        }
+        if irori_ui::focus_zones::handle_grid_arrow(
+            &event.keystroke.key,
+            &handles,
+            cols,
+            focus_first_child,
+            window,
+            cx,
+        ) {
+            cx.stop_propagation();
+        }
+    })
+}
+
+fn card_grid_inner(
+    width: &Rc<Cell<Pixels>>,
+    min_card: f32,
+    max_columns: u16,
+    cards: Vec<AnyElement>,
+    equal_rows: bool,
+    window: &Window,
+) -> Div {
     let cap = max_columns.max(1);
     let measured = width.get();
     let columns = if measured > px(0.) {
@@ -148,7 +214,15 @@ pub(crate) fn card_grid_capped(
         DEFAULT_COLUMNS.min(cap)
     };
     let rows = cards.len().div_ceil(usize::from(columns)).max(1);
+    let row_count = u16::try_from(rows).unwrap_or(u16::MAX);
     let width = width.clone();
+    let mut grid = div().w_full().grid().grid_cols(columns).gap_4();
+    grid = if equal_rows {
+        // Fractional rows share the tallest card's height.
+        grid.grid_rows_min_content(row_count)
+    } else {
+        grid.grid_rows_max_content(row_count).items_start()
+    };
     div()
         .relative()
         .w_full()
@@ -168,16 +242,7 @@ pub(crate) fn card_grid_capped(
             .left_0()
             .size_full(),
         )
-        .child(
-            div()
-                .w_full()
-                .grid()
-                .grid_cols(columns)
-                // Fractional rows share the tallest card's height.
-                .grid_rows_min_content(u16::try_from(rows).unwrap_or(u16::MAX))
-                .gap_4()
-                .children(cards),
-        )
+        .child(grid.children(cards))
 }
 
 #[cfg(test)]

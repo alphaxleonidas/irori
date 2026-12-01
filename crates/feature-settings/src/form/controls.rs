@@ -10,10 +10,9 @@ use irori_core::Runner;
 use irori_core::settings::AppSettings;
 use irori_ui::backend;
 use irori_ui::i18n::{t, t_args};
-use irori_ui::theme::Desktop;
 use serde_json::Value;
 
-use crate::appearance::{AccentPicker, FontPicker};
+use crate::appearance::{AccentPicker, FontPicker, LibraryLookShortcut, ThemeGallery};
 use crate::artwork::ArtworkPanel;
 use crate::controller_map::ButtonMapPanel;
 use crate::controllers::ControllersPanel;
@@ -23,7 +22,6 @@ use crate::igdb::IgdbPanel;
 use crate::launch_presets::LaunchPresetsPanel;
 use crate::launch_programs::LaunchProgramsPanel;
 use crate::optiscaler::OptiscalerPanel;
-use crate::optiscaler_defaults::OptiscalerDefaultsPanel;
 use crate::overlay::OverlayPanel;
 use crate::registry::{
     self, ActionKind, ChoiceOption, CustomKind, FieldKind, FieldSection, FieldSpec, NeedContext,
@@ -73,6 +71,12 @@ impl SettingsForm {
             {
                 return false;
             }
+            if matches!(f.kind, FieldKind::Panel(PanelKind::LaunchBox))
+                && self.compact
+                && !self.launchbox_visible
+            {
+                return false;
+            }
             if matches!(
                 f.kind,
                 FieldKind::Panel(PanelKind::EosOverlay | PanelKind::EglSync)
@@ -119,6 +123,18 @@ impl SettingsForm {
                     }
                     if let Some(tab) = self.subtab
                         && crate::layout::subtab_of(f) != Some(tab)
+                    {
+                        return false;
+                    }
+                    if self.compact
+                        && matches!(self.target, FormTarget::Defaults)
+                        && cfg!(target_os = "linux")
+                        && matches!(
+                            f.path,
+                            "enableDXVKFpsLimit" | "DXVKFpsCap" | "iroriFpsLimiter"
+                        )
+                        && crate::game_defaults::mangohud_installed() != Some(false)
+                        && !self.bool_value("enableDXVKFpsLimit")
                     {
                         return false;
                     }
@@ -198,19 +214,6 @@ impl SettingsForm {
         spec.needs.iter().any(|n| n.blocker(&need).is_some())
     }
 
-    pub(super) fn advanced_bucket_key(&self) -> String {
-        let scope = match &self.target {
-            FormTarget::App => "app",
-            FormTarget::Defaults => "defaults",
-            FormTarget::Game(_) => "game",
-        };
-        let fallback = match &self.filter {
-            FormFilter::Sections(s) if s.len() == 1 => s[0].label_key(),
-            _ => "all",
-        };
-        format!("{scope}-{}", self.subtab.unwrap_or(fallback))
-    }
-
     pub(super) fn build_controls(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         for spec in self.fields.clone() {
             match spec.kind {
@@ -246,6 +249,9 @@ impl SettingsForm {
                     self.texts.insert(spec.path, state);
                 }
                 FieldKind::Choice(options) => {
+                    if crate::layout::is_segmented_choice(spec.path) {
+                        continue;
+                    }
                     let items = choice_items(options);
                     let selected = self.choice_index(options, spec.path);
                     let state = cx.new(|cx| SelectState::new(items, selected, window, cx));
@@ -286,7 +292,7 @@ impl SettingsForm {
     ) {
         let view: Option<AnyView> = match kind {
             PanelKind::Controllers => Some(cx.new(ControllersPanel::new).into()),
-            PanelKind::ButtonMap => Some(cx.new(ButtonMapPanel::new).into()),
+            PanelKind::ButtonMap => Some(cx.new(|cx| ButtonMapPanel::new(window, cx)).into()),
             PanelKind::Overlay => Some(cx.new(OverlayPanel::new).into()),
             PanelKind::EosOverlay => crate::stores::epic(cx)
                 .map(|epic| cx.new(|cx| EosOverlayPanel::new(epic, window, cx)).into()),
@@ -372,16 +378,13 @@ impl SettingsForm {
                 _ => None,
             },
             PanelKind::Optiscaler => match &self.target {
-                FormTarget::Defaults => {
-                    Some(cx.new(|cx| OptiscalerDefaultsPanel::new(window, cx)).into())
-                }
                 FormTarget::Game(id) => {
                     let id = id.clone();
                     let entity = cx.new(|cx| OptiscalerPanel::new(id, window, cx));
                     self.optiscaler_panel = Some(entity.clone());
                     Some(entity.into())
                 }
-                FormTarget::App => None,
+                FormTarget::App | FormTarget::Defaults => None,
             },
             PanelKind::Sunshine => Some(cx.new(|cx| SunshinePanel::new(window, cx)).into()),
             PanelKind::QuickLaunch => {
@@ -392,9 +395,23 @@ impl SettingsForm {
                 cx.new(|cx| crate::library_folders::LibraryFoldersPanel::new(window, cx))
                     .into(),
             ),
+            PanelKind::LibraryLookShortcut => Some(cx.new(LibraryLookShortcut::new).into()),
+            PanelKind::AchievementDetails => Some(
+                cx.new(crate::general_widgets::AchievementDetailsPanel::new)
+                    .into(),
+            ),
             PanelKind::LaunchBox => crate::stores::emulation(cx).map(|store| {
-                cx.new(|cx| crate::launchbox::LaunchBoxPanel::new(store, cx))
-                    .into()
+                let entity = cx.new(|cx| crate::launchbox::LaunchBoxPanel::new(store, cx));
+                self.launchbox_visible = entity.read(cx).has_visible_content(cx);
+                self._subscriptions
+                    .push(cx.observe(&entity, |this, panel, cx| {
+                        let visible = panel.read(cx).has_visible_content(cx);
+                        if this.launchbox_visible != visible {
+                            this.launchbox_visible = visible;
+                            cx.notify();
+                        }
+                    }));
+                entity.into()
             }),
             PanelKind::SteamLaunchOptions => match &self.target {
                 FormTarget::Game(id) if id.runner == Runner::Steam => {
@@ -433,6 +450,11 @@ impl SettingsForm {
 
     fn placeholder(&self, spec: &FieldSpec, cx: &App) -> SharedString {
         match spec.kind {
+            FieldKind::Text(TextKind::Secret)
+                if spec.path == "steamGridDbApiKey" && backend(cx).steamgrid_key_saved_cached() =>
+            {
+                t("settings.field.secret_saved_placeholder")
+            }
             FieldKind::Text(TextKind::Secret)
                 if !value_to_text(self.value(spec.path)).is_empty() =>
             {
@@ -584,24 +606,8 @@ impl SettingsForm {
                 self.sync_hide_gpu_select(window, cx);
             }
             CustomKind::ThemeName => {
-                let items = theme_items(cx);
-                let current = value_to_text(self.value(spec.path));
-                let selected = items
-                    .iter()
-                    .position(|i| i.key.as_ref() == current)
-                    .map(|ix| IndexPath::default().row(ix));
-                let state =
-                    cx.new(|cx| SelectState::new(items, selected, window, cx).searchable(true));
-                self._subscriptions.push(cx.subscribe_in(
-                    &state,
-                    window,
-                    |this, _, event: &SelectEvent<Vec<ChoiceItem>>, window, cx| {
-                        if let SelectEvent::Confirm(Some(name)) = event {
-                            this.pick_theme(name, window, cx);
-                        }
-                    },
-                ));
-                self.choices.insert(spec.path, state);
+                let view = cx.new(ThemeGallery::new);
+                self.panels.insert(spec.path, view.into());
             }
             CustomKind::AccentColor => {
                 let view = cx.new(|cx| AccentPicker::new(window, cx));
@@ -611,10 +617,9 @@ impl SettingsForm {
                 let view = cx.new(|cx| FontPicker::new(window, cx));
                 self.panels.insert(spec.path, view.into());
             }
-            CustomKind::FontSize | CustomKind::TileSize | CustomKind::Percent => {
+            CustomKind::FontSize | CustomKind::Percent => {
                 let (min, max, step) = match kind {
                     CustomKind::FontSize => (12., 24., 1.),
-                    CustomKind::TileSize => (8., 16., 0.5),
                     _ => (0., 100., 5.),
                 };
                 let current = self
@@ -642,6 +647,28 @@ impl SettingsForm {
                 ));
                 self.sliders.insert(spec.path, state);
             }
+            CustomKind::DownloadSpeed => {
+                let text = value_to_text(self.value(spec.path));
+                let state = cx.new(|cx| InputState::new(window, cx).default_value(text));
+                let path = spec.path;
+                self._subscriptions.push(cx.subscribe_in(
+                    &state,
+                    window,
+                    move |this, _, event: &InputEvent, window, cx| match event {
+                        InputEvent::Blur | InputEvent::PressEnter { .. } => {
+                            this.commit_text(path, window, cx)
+                        }
+                        InputEvent::Change => {
+                            if this.errors.remove(path).is_some() {
+                                cx.notify();
+                            }
+                        }
+                        InputEvent::Focus => {}
+                    },
+                ));
+                self.texts.insert(spec.path, state);
+            }
+            CustomKind::NetworkMode => {}
         }
     }
 
@@ -721,7 +748,6 @@ impl SettingsForm {
         for (path, state) in &self.choices {
             let items = match registry::find(path).map(|f| f.kind) {
                 Some(FieldKind::Choice(options)) => choice_items(options),
-                Some(FieldKind::Custom(CustomKind::ThemeName)) => theme_items(cx),
                 Some(FieldKind::Custom(CustomKind::ToolVersion(_))) => {
                     self.tool_version_items(path)
                 }
@@ -770,28 +796,6 @@ pub(super) fn hide_gpu_items(
             name.to_string().into()
         };
         items.push(ChoiceItem::new(current.to_string(), label));
-    }
-    items
-}
-
-/// The default theme followed by every theme of the theme registry.
-fn theme_items(cx: &App) -> Vec<ChoiceItem> {
-    let default = match irori_ui::theme::followed_desktop(cx) {
-        Some(Desktop::Omarchy) => "settings.theme.omarchy",
-        Some(Desktop::Cosmic) => "settings.theme.cosmic",
-        Some(Desktop::Kde) => "settings.theme.kde",
-        Some(Desktop::Wallpaper) => "settings.theme.wallpaper",
-        None => "settings.theme.default",
-    };
-    let mut items = vec![ChoiceItem::new("", t(default))];
-    for (name, dark) in irori_ui::theme::theme_names(cx) {
-        let key = if dark {
-            "settings.theme.dark_variant"
-        } else {
-            "settings.theme.light_variant"
-        };
-        let label = t_args(key, &[("name", &name)]);
-        items.push(ChoiceItem::new(name, label));
     }
     items
 }

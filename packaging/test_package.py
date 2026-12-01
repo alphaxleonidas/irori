@@ -95,7 +95,7 @@ class LinuxPackagingTests(unittest.TestCase):
         self.addCleanup(system_root.stop)
         self.zsync = True
 
-    def build_appimage(self):
+    def build_appimage(self, aria2: Path | None = None):
         """Package with a stand-in appimagetool; returns the AppImage, the
         command and what the AppDir held when the tool ran."""
         seen = {"patchelf": []}
@@ -116,7 +116,9 @@ class LinuxPackagingTests(unittest.TestCase):
             return subprocess.CompletedProcess(command, 0)
 
         with patch.object(package.subprocess, "run", side_effect=appimagetool):
-            tarball = package.package("linux", self.binaries, self.root / "output", appimage=True)
+            tarball = package.package(
+                "linux", self.binaries, self.root / "output", appimage=True, aria2=aria2
+            )
         return tarball, seen
 
     def test_tarball_holds_every_file_the_distribution_packages_install(self):
@@ -261,6 +263,40 @@ class LinuxPackagingTests(unittest.TestCase):
             package.package("windows", self.binaries, self.root / "output", appimage=True)
         self.assertFalse((self.root / "output").exists())
 
+    @needs_posix_links
+    def test_appimage_bundles_aria2c_with_isolated_rpath_and_excludes_it_from_tarball(self):
+        lib = self.system / "usr/lib/x86_64-linux-gnu"
+        write_elf(lib / "libcrypto.so.3", ["libc.so.6"])
+        write_elf(lib / "libssl.so.3", ["libcrypto.so.3", "libc.so.6"])
+        write_elf(lib / "ossl-modules/legacy.so", ["libcrypto.so.3", "libc.so.6"])
+        aria2 = self.root / "aria2c"
+        write_elf(aria2, ["libssl.so.3", "libcrypto.so.3", "libz.so.1", "libc.so.6"])
+
+        tarball, seen = self.build_appimage(aria2=aria2)
+        with tarfile.open(tarball) as tar:
+            self.assertNotIn("Irori/aria2c", tar.getnames())
+        self.assertIn("usr/bin/aria2c", seen["files"])
+        self.assertIn("usr/lib/aria2/aria2c", seen["files"])
+        self.assertIn("usr/lib/aria2/libssl.so.3", seen["files"])
+        self.assertIn("usr/lib/aria2/libcrypto.so.3", seen["files"])
+        self.assertIn("usr/lib/aria2/ossl-modules/legacy.so", seen["files"])
+        appdir = Path(seen["command"][-2])
+        self.assertIn(
+            ["--set-rpath", "$ORIGIN", str(appdir / "usr/lib/aria2/aria2c")],
+            seen["patchelf"],
+        )
+        self.assertIn(
+            ["--set-rpath", "$ORIGIN/..", str(appdir / "usr/lib/aria2/ossl-modules/legacy.so")],
+            seen["patchelf"],
+        )
+
+    @needs_posix_links
+    def test_appimage_rejects_mismatched_aria2c_architecture(self):
+        aria2 = self.root / "aria2c-arm64"
+        write_elf(aria2, ["libc.so.6"], machine=package.ELF_AARCH64)
+        with self.assertRaisesRegex(ValueError, "aria2c is aarch64, but the AppImage is x86_64"):
+            self.build_appimage(aria2=aria2)
+
     def version(self):
         return tomllib.loads((Path(package.__file__).resolve().parent.parent / "Cargo.toml").read_text())["workspace"]["package"]["version"]
 
@@ -385,6 +421,27 @@ class WindowsPackagingTests(unittest.TestCase):
         with patch.dict(os.environ, {"IRORI_WINDOWS_CRT_DIR": "", "VCToolsRedistDir": str(root), "ProgramFiles(x86)": str(self.root / "absent") }):
             self.assertEqual(package.windows_crt_directory(), expected)
             self.assertEqual(package.windows_crt_directory("arm64"), arm)
+
+    def test_windows_icon_uses_bmp_frames_below_256_and_png_at_256(self):
+        ico = Path(package.__file__).resolve().parent / "irori.ico"
+        data = ico.read_bytes()
+        reserved, icon_type, count = struct.unpack_from("<HHH", data, 0)
+        self.assertEqual((reserved, icon_type), (0, 1))
+        found = {}
+        for index in range(count):
+            width, height, _, _, _, bpp, size, offset = struct.unpack_from("<BBBBHHII", data, 6 + index * 16)
+            dim = (width or 256, height or 256)
+            payload = data[offset:offset + size]
+            self.assertEqual(len(payload), size)
+            found[dim] = (bpp, payload)
+        self.assertEqual(set(found), {(16, 16), (24, 24), (32, 32), (48, 48), (64, 64), (128, 128), (256, 256)})
+        for (width, height), (bpp, payload) in found.items():
+            self.assertEqual(bpp, 32)
+            if width == 256:
+                self.assertTrue(payload.startswith(b"\x89PNG\r\n\x1a\n"))
+            else:
+                header_size, bmp_w, bmp_h, planes, bit_count = struct.unpack_from("<IiiHH", payload, 0)
+                self.assertEqual((header_size, bmp_w, bmp_h, planes, bit_count), (40, width, height * 2, 1, 32))
 
     def version(self):
         return tomllib.loads((Path(package.__file__).resolve().parent.parent / "Cargo.toml").read_text())["workspace"]["package"]["version"]

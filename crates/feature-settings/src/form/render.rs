@@ -1,10 +1,15 @@
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::button::{Button, ButtonGroup, ButtonVariants as _};
 use gpui_kit::component::input::{Input, Textarea, TextareaState};
+use gpui_kit::component::link::Link;
 use gpui_kit::component::select::Select;
 use gpui_kit::component::slider::Slider;
 use gpui_kit::component::switch::Switch;
-use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::tag::Tag;
+use gpui_kit::component::{
+    ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _, StyledExt as _, h_flex,
+    v_flex,
+};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, Context, ElementId, Entity, InteractiveElement as _, IntoElement,
@@ -15,10 +20,12 @@ use irori_ui::Route;
 use irori_ui::i18n::t;
 use serde_json::Value;
 
-use crate::registry::{ActionKind, CustomKind, FieldKind, FieldSpec, PanelKind, TextKind};
+use crate::registry::{
+    ActionKind, ChoiceValue, CustomKind, FieldKind, FieldSpec, PanelKind, TextKind,
+};
 use crate::widgets::{
-    PairedRow, RowState, field_row, group_header, group_panel, muted, paired_field_row, panel,
-    section_heading,
+    PairedRow, RowState, SegmentedOption, field_row, group_header, group_panel, muted,
+    paired_field_row, panel, section_heading, segmented_choice,
 };
 
 use super::SettingsForm;
@@ -88,17 +95,27 @@ impl SettingsForm {
         let mut row = RowState {
             label,
             help: self.field_help(spec),
+            help_link: None,
             tooltip: (!tooltip.is_empty()).then(|| (SharedString::new_static(path), tooltip)),
             tag: spec.tag.map(|tag| tag.text()),
+            status: None,
             reset,
             disabled_reason,
             error: self.errors.get(spec.path).cloned(),
             stacked: false,
         };
         let control = self.render_control(spec, disabled, false, Some(&mut row), window, cx);
+        let highlighted = self.highlighted_field == Some(path);
+        let theme = cx.theme();
         field_row(row, control, cx)
             .id(id("row"))
             .debug_selector(move || format!("row-{path}"))
+            .when(highlighted, |d| {
+                d.rounded(theme.radius)
+                    .bg(theme.primary.opacity(0.14))
+                    .border_1()
+                    .border_color(theme.primary.opacity(0.45))
+            })
             .into_any_element()
     }
 
@@ -137,6 +154,9 @@ impl SettingsForm {
         let pair_id = pair.first;
         let tooltip = (!pair.tooltip_key.is_empty())
             .then(|| (SharedString::new_static(pair_id), t(pair.tooltip_key)));
+        let highlighted = self.highlighted_field == Some(first.path)
+            || self.highlighted_field == Some(second.path);
+        let theme = cx.theme();
         paired_field_row(
             PairedRow {
                 label: t(pair.label_key),
@@ -153,6 +173,12 @@ impl SettingsForm {
         )
         .id(ElementId::Name(format!("pair-{pair_id}").into()))
         .debug_selector(move || format!("pair-{pair_id}"))
+        .when(highlighted, |d| {
+            d.rounded(theme.radius)
+                .bg(theme.primary.opacity(0.14))
+                .border_1()
+                .border_color(theme.primary.opacity(0.45))
+        })
         .into_any_element()
     }
 
@@ -169,18 +195,144 @@ impl SettingsForm {
         let path = spec.path;
         let label = spec.label_text();
         match spec.kind {
-            FieldKind::Toggle => Switch::new(id("field"))
-                .checked(self.bool_value(spec.path))
-                .disabled(disabled)
-                .accessibility_label(label)
-                .on_change(cx.listener(move |this, on: &bool, window, cx| {
-                    this.write(path, Value::Bool(*on), window, cx)
-                }))
-                .into_any_element(),
+            FieldKind::Toggle => {
+                let inverted = spec.inverted;
+                let checked = if spec.path == "iroriUi.reduceMotion" {
+                    self.bool_value("iroriUi.reduceMotion") || self.bool_value("disableAnimations")
+                } else {
+                    self.bool_value(spec.path)
+                } ^ inverted;
+                Switch::new(id("field"))
+                    .checked(checked)
+                    .disabled(disabled)
+                    .accessibility_label(label)
+                    .on_change(cx.listener(move |this, on: &bool, window, cx| {
+                        this.write(path, Value::Bool(*on ^ inverted), window, cx)
+                    }))
+                    .into_any_element()
+            }
             FieldKind::Text(kind) => {
+                if let TextKind::Number { min, max } = kind
+                    && path == "iroriSteamTagLimit"
+                {
+                    let current = self
+                        .value(path)
+                        .and_then(Value::as_u64)
+                        .map(|n| (n as u32).clamp(min, max))
+                        .unwrap_or(max);
+                    let dec = current.saturating_sub(1).max(min);
+                    let inc = current.saturating_add(1).min(max);
+                    return h_flex()
+                        .gap_1()
+                        .items_center()
+                        .child(
+                            Button::new(id("dec"))
+                                .outline()
+                                .small()
+                                .icon(IconName::Minus)
+                                .accessibility_label(t("settings.stepper.decrease"))
+                                .disabled(disabled || current <= min)
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.write(path, Value::from(dec), window, cx);
+                                })),
+                        )
+                        .child(
+                            div()
+                                .w_10()
+                                .text_center()
+                                .text_sm()
+                                .font_medium()
+                                .child(current.to_string()),
+                        )
+                        .child(
+                            Button::new(id("inc"))
+                                .outline()
+                                .small()
+                                .icon(IconName::Plus)
+                                .accessibility_label(t("settings.stepper.increase"))
+                                .disabled(disabled || current >= max)
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.write(path, Value::from(inc), window, cx);
+                                })),
+                        )
+                        .into_any_element();
+                }
                 let Some(state) = self.texts.get(spec.path) else {
                     return div().into_any_element();
                 };
+                if path == "steamGridDbApiKey" {
+                    let has_key = !self
+                        .value(path)
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .trim()
+                        .is_empty();
+                    if let Some(row) = row {
+                        row.status = Some(
+                            if has_key {
+                                Tag::success()
+                                    .xsmall()
+                                    .child(t("settings.steamgriddb.configured"))
+                            } else {
+                                Tag::secondary()
+                                    .xsmall()
+                                    .outline()
+                                    .child(t("settings.steamgriddb.not_set"))
+                            }
+                            .into_any_element(),
+                        );
+                        row.help_link = Some(
+                            Link::new("steamgriddb-api-key-link")
+                                .href("https://www.steamgriddb.com/profile/preferences/api")
+                                .text_xs()
+                                .child(t("settings.steamgriddb.get_key"))
+                                .into_any_element(),
+                        );
+                    }
+                    let input = Input::new(state)
+                        .id(id("field"))
+                        .aria_label(label)
+                        .disabled(disabled)
+                        .mask_toggle()
+                        .w_64();
+                    return h_flex()
+                        .gap_2()
+                        .items_center()
+                        .child(input)
+                        .when(has_key, |r| {
+                            r.child(
+                                Button::new("steamgriddb-clear")
+                                    .ghost()
+                                    .small()
+                                    .label(t("settings.steamgriddb.clear"))
+                                    .disabled(disabled)
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.write(path, Value::String(String::new()), window, cx);
+                                    })),
+                            )
+                        })
+                        .into_any_element();
+                }
+                let open_dir = (kind == TextKind::Directory).then(|| {
+                    let raw = self
+                        .value(path)
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .trim()
+                        .to_string();
+                    let has_path = !raw.is_empty();
+                    Button::new(id("open-dir"))
+                        .debug_selector(move || format!("open-dir-{path}"))
+                        .ghost()
+                        .xsmall()
+                        .icon(IconName::ExternalLink)
+                        .accessibility_label(t("settings.action.open_folder"))
+                        .tooltip(t("settings.action.open_folder"))
+                        .disabled(disabled || !has_path)
+                        .on_click(move |_, window, cx| {
+                            super::open_existing_directory(&raw, window, cx);
+                        })
+                });
                 let picker = matches!(kind, TextKind::Directory | TextKind::File).then(|| {
                     Button::new(id("pick"))
                         .ghost()
@@ -199,12 +351,22 @@ impl SettingsForm {
                 let prefixes = (path == "winePrefix")
                     .then(|| self.prefix_menu(disabled, cx))
                     .flatten();
-                let picker = match (picker, prefixes) {
-                    (Some(picker), Some(menu)) => {
-                        Some(h_flex().child(menu).child(picker).into_any_element())
-                    }
-                    (picker, _) => picker.map(IntoElement::into_any_element),
-                };
+                let mut suffix_controls: Vec<AnyElement> = Vec::new();
+                if let Some(menu) = prefixes {
+                    suffix_controls.push(menu.into_any_element());
+                }
+                if let Some(open) = open_dir {
+                    suffix_controls.push(open.into_any_element());
+                }
+                if let Some(pick) = picker {
+                    suffix_controls.push(pick.into_any_element());
+                }
+                let picker = (!suffix_controls.is_empty()).then(|| {
+                    h_flex()
+                        .items_center()
+                        .children(suffix_controls)
+                        .into_any_element()
+                });
                 let wide = matches!(
                     kind,
                     TextKind::Plain | TextKind::Directory | TextKind::File | TextKind::Secret
@@ -213,6 +375,7 @@ impl SettingsForm {
                     .id(id("field"))
                     .aria_label(label)
                     .disabled(disabled)
+                    .when(kind == TextKind::Secret, Input::mask_toggle)
                     .when(wide && !compact_pair, |i| i.w_80())
                     .when(wide && compact_pair, |i| i.w_48())
                     .when(!wide && !compact_pair, |i| i.w_24())
@@ -220,16 +383,57 @@ impl SettingsForm {
                     .when_some(picker, |i, p| i.suffix(p))
                     .into_any_element()
             }
-            FieldKind::Choice(_) => match self.choices.get(spec.path) {
-                Some(state) => Select::new(state)
-                    .id(id("field"))
-                    .accessibility_label(label)
-                    .disabled(disabled)
-                    .when(compact_pair, |s| s.w_40())
-                    .when(!compact_pair, |s| s.w_64())
-                    .into_any_element(),
-                None => div().into_any_element(),
-            },
+            FieldKind::Choice(options) if crate::layout::is_segmented_choice(spec.path) => {
+                let current = self.value(spec.path).cloned().unwrap_or(Value::Null);
+                let items = options.iter().map(|opt| {
+                    let key = opt.value.key();
+                    let seg_id = format!("seg-{path}-{key}");
+                    let json = opt.value.to_json();
+                    SegmentedOption {
+                        id: ElementId::Name(seg_id.clone().into()),
+                        debug_id: seg_id,
+                        label: opt.label.text(),
+                        selected: opt.value.matches(&current),
+                        on_click: Box::new(cx.listener(move |this, _, window, cx| {
+                            this.write(path, json.clone(), window, cx)
+                        })),
+                    }
+                });
+                segmented_choice(items, disabled, cx)
+            }
+            FieldKind::Choice(options) => {
+                if path == "iroriArtCacheLimit" && !compact_pair {
+                    let current = self.value(path).cloned().unwrap_or(Value::Null);
+                    return h_flex()
+                        .gap_1()
+                        .flex_wrap()
+                        .items_center()
+                        .children(options.iter().enumerate().map(|(ix, opt)| {
+                            let selected = opt.value.matches(&current);
+                            let val = opt.value;
+                            Button::new(ElementId::Name(format!("art-cache-{ix}").into()))
+                                .outline()
+                                .small()
+                                .selected(selected)
+                                .disabled(disabled)
+                                .label(opt.label.text())
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.write(path, val.to_json(), window, cx);
+                                }))
+                        }))
+                        .into_any_element();
+                }
+                match self.choices.get(spec.path) {
+                    Some(state) => Select::new(state)
+                        .id(id("field"))
+                        .accessibility_label(label)
+                        .disabled(disabled)
+                        .when(compact_pair, |s| s.w_40())
+                        .when(!compact_pair, |s| s.w_64())
+                        .into_any_element(),
+                    None => div().into_any_element(),
+                }
+            }
             FieldKind::Custom(kind) => {
                 let mut fallback = RowState::default();
                 let row = row.unwrap_or(&mut fallback);
@@ -239,6 +443,9 @@ impl SettingsForm {
                         | CustomKind::DllOverrides
                         | CustomKind::Wrappers
                         | CustomKind::GogSaves
+                        | CustomKind::ThemeName
+                        | CustomKind::AccentColor
+                        | CustomKind::DownloadSpeed
                 ) {
                     row.stacked = true;
                 }
@@ -261,9 +468,7 @@ impl SettingsForm {
                     row.help = summary.clone();
                 }
                 let (key, danger) = match action {
-                    ActionKind::ClearCaches => ("settings.action.clear_caches", false),
                     ActionKind::ResetSettings => ("settings.action.reset_settings", true),
-                    ActionKind::OpenLogsFolder => ("settings.action.open_folder", false),
                     ActionKind::ImportHeroic
                     | ActionKind::ImportLutris
                     | ActionKind::ImportBottles
@@ -323,7 +528,7 @@ impl SettingsForm {
                 {
                     row.help = bin.to_string().into();
                 }
-                Select::new(&wine.select)
+                let select = Select::new(&wine.select)
                     .id("field-wineVersion")
                     .accessibility_label(spec.label_text())
                     .placeholder(if wine.loading {
@@ -331,8 +536,25 @@ impl SettingsForm {
                     } else {
                         t("settings.wine.choose_build")
                     })
-                    .w_64()
-                    .into_any_element()
+                    .w_64();
+                if matches!(self.target, super::FormTarget::Defaults)
+                    && crate::view::SettingsSection::WineManager.supported_on_host()
+                {
+                    h_flex()
+                        .gap_2()
+                        .items_center()
+                        .child(select)
+                        .child(
+                            Button::new("wine-version-manage")
+                                .outline()
+                                .small()
+                                .label(t("settings.game_defaults.wine.manage"))
+                                .on_click(|_, _, cx| irori_ui::navigate(Route::WineManager, cx)),
+                        )
+                        .into_any_element()
+                } else {
+                    select.into_any_element()
+                }
             }
             CustomKind::ToolVersion(_) => match self.choices.get(path) {
                 Some(state) => Select::new(state)
@@ -362,26 +584,19 @@ impl SettingsForm {
                     .into_any_element(),
                 None => div().into_any_element(),
             },
-            CustomKind::ThemeName => match self.choices.get(path) {
-                Some(state) => Select::new(state)
-                    .id("field-themeName")
-                    .accessibility_label(spec.label_text())
-                    .w_64()
-                    .into_any_element(),
-                None => div().into_any_element(),
-            },
-            CustomKind::AccentColor | CustomKind::FontFamily => match self.panels.get(path) {
-                Some(view) => view.clone().into_any_element(),
-                None => div().into_any_element(),
-            },
-            CustomKind::FontSize | CustomKind::TileSize | CustomKind::Percent => {
+            CustomKind::ThemeName | CustomKind::AccentColor | CustomKind::FontFamily => {
+                match self.panels.get(path) {
+                    Some(view) => view.clone().into_any_element(),
+                    None => div().into_any_element(),
+                }
+            }
+            CustomKind::FontSize | CustomKind::Percent => {
                 let Some(state) = self.sliders.get(path) else {
                     return div().into_any_element();
                 };
                 let v = state.read(cx).value().start();
                 let label = match kind {
                     CustomKind::FontSize => format!("{:.0}%", v / 16. * 100.),
-                    CustomKind::TileSize => format!("{v:.1} rem"),
                     _ => format!("{v:.0}%"),
                 };
                 let defaults = UiPrefs::default();
@@ -390,8 +605,7 @@ impl SettingsForm {
                     "iroriUi.libraryBackgroundStrength" => {
                         defaults.library_background_strength as f32
                     }
-                    "iroriUi.libraryBackgroundDim" => defaults.library_background_dim as f32,
-                    _ => defaults.tile_size,
+                    _ => defaults.library_background_dim as f32,
                 };
                 h_flex()
                     .gap_3()
@@ -430,6 +644,85 @@ impl SettingsForm {
             | CustomKind::DllOverrides
             | CustomKind::Wrappers
             | CustomKind::GogSaves => self.render_pairs(spec, cx).into_any_element(),
+            CustomKind::DownloadSpeed => {
+                let Some(state) = self.texts.get(path) else {
+                    return div().into_any_element();
+                };
+                let current = self.value(path).and_then(Value::as_u64).unwrap_or(0);
+                let muted_fg = cx.theme().muted_foreground;
+                let presets: [(u64, SharedString); 5] = [
+                    (0, t("settings.download_speed.unlimited")),
+                    (5_120, "5 MB/s".into()),
+                    (15_360, "15 MB/s".into()),
+                    (30_720, "30 MB/s".into()),
+                    (51_200, "50 MB/s".into()),
+                ];
+                h_flex()
+                    .w_full()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        Input::new(state)
+                            .id("field-maxDownloadSpeed")
+                            .aria_label(spec.label_text())
+                            .w_40()
+                            .suffix(div().text_xs().text_color(muted_fg).child("KB/s")),
+                    )
+                    .child(
+                        h_flex()
+                            .flex_wrap()
+                            .gap_1p5()
+                            .children(presets.into_iter().map(|(kbps, preset_label)| {
+                                let active = current == kbps;
+                                Button::new(ElementId::Name(format!("speed-preset-{kbps}").into()))
+                                    .debug_selector(move || format!("speed-preset-{kbps}"))
+                                    .xsmall()
+                                    .when(active, |b| b.primary())
+                                    .when(!active, |b| b.outline())
+                                    .label(preset_label)
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.errors.remove(path);
+                                        if let Some(input) = this.texts.get(path) {
+                                            input.update(cx, |s, cx| {
+                                                s.set_value(kbps.to_string(), window, cx)
+                                            });
+                                        }
+                                        this.write(path, Value::from(kbps), window, cx);
+                                    }))
+                            })),
+                    )
+                    .into_any_element()
+            }
+            CustomKind::NetworkMode => {
+                let current = self.value(path).and_then(Value::as_str).unwrap_or("auto");
+                row.help = match current {
+                    "online" => t("settings.network_mode.hint.online"),
+                    "offline" => t("settings.network_mode.hint.offline"),
+                    _ => t("settings.network_mode.hint.auto"),
+                };
+                ButtonGroup::new("field-iroriNetworkMode")
+                    .outline()
+                    .small()
+                    .children(crate::registry::NETWORK_MODE.iter().map(|opt| {
+                        let key = match opt.value {
+                            ChoiceValue::Str(s) => s,
+                            _ => "auto",
+                        };
+                        Button::new(ElementId::Name(format!("network-mode-{key}").into()))
+                            .debug_selector(move || format!("network-mode-{key}"))
+                            .label(opt.label.text())
+                            .selected(current == key)
+                    }))
+                    .on_click(cx.listener(|this, ix: &Vec<usize>, window, cx| {
+                        if let Some(&i) = ix.first()
+                            && let Some(opt) = crate::registry::NETWORK_MODE.get(i)
+                        {
+                            this.write("iroriNetworkMode", opt.value.to_json(), window, cx);
+                        }
+                    }))
+                    .into_any_element()
+            }
         }
     }
 
@@ -671,7 +964,21 @@ impl SettingsForm {
                 first_group = false;
             }
             let first = rows.is_none();
-            let row_content = if compact_rows
+            let row_content = if matches!(
+                spec.kind,
+                FieldKind::Panel(PanelKind::LibraryLookShortcut | PanelKind::Replay)
+            ) {
+                let path = spec.path;
+                i += 1;
+                div()
+                    .id(ElementId::Name(format!("row-{path}").into()))
+                    .debug_selector(move || format!("row-{path}"))
+                    .w_full()
+                    .px_4()
+                    .py_3()
+                    .children(self.panels.get(path).cloned())
+                    .into_any_element()
+            } else if compact_rows
                 && i + 1 < fields.len()
                 && fields[i + 1].section == spec.section
                 && fields[i + 1].group == spec.group

@@ -60,6 +60,7 @@
 
 // Only the Linux grab reads raw events; the tests run everywhere.
 pub mod bindings;
+mod capture;
 pub mod drawing;
 #[cfg(any(target_os = "linux", test))]
 mod evdev;
@@ -87,6 +88,7 @@ use irori_ui::i18n::{t, t_args};
 use irori_ui::nav::{self, navigator};
 use parking_lot::RwLock;
 
+pub use capture::{ButtonCapture, capture_buttons, capture_buttons_raw, is_capturing};
 pub use hint::HoldHintView;
 pub use input::{
     Chord, Chords, ConnectWatch, ControllerKind, Deduper, EchoFilter, GamepadInput, GuideTap,
@@ -112,7 +114,9 @@ actions!(
         Back,
         /// Secondary action of the focused item, e.g. play directly (X / Square).
         Alt,
-        /// Open the context or quick menu (Y / Triangle / Start).
+        /// Open library search (Y / Triangle) or type Space in the OSK.
+        Search,
+        /// Open the context or quick menu (Start / Options / +).
         Menu,
         /// Previous page (LB / L1).
         PrevPage,
@@ -179,6 +183,23 @@ pub struct ControllerInfo {
 }
 
 impl ControllerInfo {
+    /// Construct a controller descriptor (useful for calibration fallbacks and tests).
+    pub fn new(
+        name: impl Into<String>,
+        kind: ControllerKind,
+        vendor: Option<u16>,
+        product: Option<u16>,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            kind,
+            battery: Battery::Unknown,
+            vendor,
+            product,
+            bluetooth: None,
+        }
+    }
+
     /// Who this controller is, to tell a new one from one already there.
     pub fn identity(&self) -> PadIdentity {
         PadIdentity {
@@ -286,6 +307,7 @@ pub fn install(cx: &mut App) {
     let settings = cx
         .try_global::<irori_ui::Models>()
         .map(|m| m.settings.clone());
+    let capture_flag = capture::state(cx).active_flag();
     let shared = {
         let (disabled, initial, repeat, overlay) = settings
             .as_ref()
@@ -299,7 +321,7 @@ pub fn install(cx: &mut App) {
                 )
             })
             .unwrap_or((false, 300, 50, Chords::default()));
-        let shared = SharedConfig::new(disabled, initial, repeat, overlay);
+        let shared = SharedConfig::new(disabled, initial, repeat, overlay, capture_flag);
         if let Some(settings) = &settings {
             shared.set_hold(&settings.read(cx).app.ui);
         }
@@ -373,7 +395,11 @@ pub fn install(cx: &mut App) {
         let echoes = echoes.clone();
         cx.intercept_keystrokes(move |event, _, cx| {
             let keystroke = &event.keystroke;
-            if SYNTHESIZING.get() || keystroke.modifiers.modified() {
+            if SYNTHESIZING.get() || keystroke.key.eq_ignore_ascii_case("f24") {
+                return;
+            }
+            set_last_input_source(InputSource::Keyboard);
+            if keystroke.modifiers.modified() {
                 return;
             }
             if let Some(input) = keyboard_equivalent(&keystroke.key)
@@ -485,6 +511,35 @@ thread_local! {
     /// Set while Irori types a key itself for a controller input, so the
     /// echo filter lets it through.
     static SYNTHESIZING: Cell<bool> = const { Cell::new(false) };
+    /// Source of the most recent user input (controller vs physical keyboard
+    /// or mouse). Persists across GPUI's deferred action queue so handlers
+    /// running after `route_in_window` returns still see `Controller`.
+    static LAST_INPUT_SOURCE: Cell<InputSource> = const { Cell::new(InputSource::Keyboard) };
+}
+
+/// Source of the most recent navigation input.
+pub fn last_input_source() -> InputSource {
+    LAST_INPUT_SOURCE.get()
+}
+
+/// Record whether the latest user input came from a controller or keyboard/mouse.
+pub fn set_last_input_source(source: InputSource) {
+    LAST_INPUT_SOURCE.set(source);
+}
+
+/// Whether Irori is currently synthesizing a keystroke on behalf of a controller.
+pub fn is_synthesizing() -> bool {
+    SYNTHESIZING.get()
+}
+
+fn hint_family(kind: ControllerKind) -> irori_ui::controller_hint::HintFamily {
+    match kind {
+        ControllerKind::PlayStation4 | ControllerKind::PlayStation5 => {
+            irori_ui::controller_hint::HintFamily::PlayStation
+        }
+        ControllerKind::Nintendo => irori_ui::controller_hint::HintFamily::Nintendo,
+        _ => irori_ui::controller_hint::HintFamily::Xbox,
+    }
 }
 
 fn on_message(
@@ -500,6 +555,9 @@ fn on_message(
             let pads: Vec<PadIdentity> = list.iter().map(ControllerInfo::identity).collect();
             let active = cx.active_window().is_some();
             let connected = watch.borrow_mut().update(&pads, active, Instant::now());
+            if list.is_empty() {
+                irori_ui::controller_hint::clear(cx);
+            }
             model.update(cx, |m, cx| {
                 if list.is_empty() {
                     m.last_kind = None;
@@ -511,8 +569,33 @@ fn on_message(
                 open_for_controller(cx);
             }
         }
-        Message::Chord(chord) => on_chord(chord, cx),
+        Message::RawButton {
+            button,
+            kind,
+            identity,
+        } => {
+            if let Some(mapped) = bindings::input(button, kind) {
+                echoes
+                    .borrow_mut()
+                    .accept(InputSource::Controller, mapped, Instant::now());
+            }
+            model.update(cx, |m, cx| {
+                if m.last_kind != Some(kind) {
+                    m.last_kind = Some(kind);
+                    cx.notify();
+                }
+            });
+            capture::deliver(button, kind, identity, cx);
+        }
+        Message::Chord(chord) => {
+            if !capture::is_capturing(cx) {
+                on_chord(chord, cx);
+            }
+        }
         Message::BackStart if !disabled => {
+            if capture::is_capturing(cx) {
+                return;
+            }
             if crate::overlay::is_open(cx) {
                 crate::overlay::close(cx);
             } else if crate::overlay::wanted(cx) {
@@ -520,15 +603,28 @@ fn on_message(
             }
         }
         Message::BackStart => {}
-        Message::Hold(event) => on_hold(event, disabled, model, cx),
+        Message::Hold(event) => {
+            if capture::is_capturing(cx) {
+                model.update(cx, |m, cx| {
+                    if m.hold.take().is_some() {
+                        cx.notify();
+                    }
+                });
+                return;
+            }
+            on_hold(event, disabled, model, cx);
+        }
         Message::Input { input, kind } => {
             if disabled
+                || capture::is_capturing(cx)
                 || !echoes
                     .borrow_mut()
                     .accept(InputSource::Controller, input, Instant::now())
             {
                 return;
             }
+            let shown = bindings::current().display_kind(kind);
+            irori_ui::controller_hint::set_active(hint_family(shown), cx);
             model.update(cx, |m, cx| {
                 if m.last_kind != Some(kind) {
                     m.last_kind = Some(kind);
@@ -632,6 +728,7 @@ pub fn action_for(input: GamepadInput) -> Box<dyn Action> {
         GamepadInput::Confirm => Box::new(Confirm),
         GamepadInput::Back => Box::new(Back),
         GamepadInput::Alt => Box::new(Alt),
+        GamepadInput::Search => Box::new(Search),
         GamepadInput::Menu => Box::new(Menu),
         GamepadInput::PrevPage => Box::new(PrevPage),
         GamepadInput::NextPage => Box::new(NextPage),
@@ -670,7 +767,11 @@ fn active_window(cx: &mut App) -> Option<AnyWindowHandle> {
 }
 
 /// Route one input to the active window (see the module docs).
+/// Suppressed while a [`ButtonCapture`] guard is active.
 pub fn dispatch_input(input: GamepadInput, cx: &mut App) {
+    if capture::is_capturing(cx) {
+        return;
+    }
     match active_window(cx) {
         Some(handle) => {
             let hide = hides_pointer(cx);
@@ -691,9 +792,43 @@ pub fn dispatch_input(input: GamepadInput, cx: &mut App) {
     }
 }
 
+/// Deliver a physical controller button press for a default device identity:
+/// while a [`ButtonCapture`] guard is active, invoke the capture callback and
+/// suppress normal UI navigation (returning `true`); otherwise map through the
+/// active [`bindings`] and dispatch normally (returning `false`).
+pub fn dispatch_raw_button(button: PadButton, kind: ControllerKind, cx: &mut App) -> bool {
+    dispatch_raw_button_for(button, kind, PadIdentity::default(), cx)
+}
+
+/// Deliver a physical controller button press for a specific [`PadIdentity`].
+/// In raw capture mode (`capture_buttons_raw`), the button is delivered
+/// untranslated; in calibrated capture or normal mode, per-device calibration
+/// translates the physical button first.
+pub fn dispatch_raw_button_for(
+    button: PadButton,
+    kind: ControllerKind,
+    identity: PadIdentity,
+    cx: &mut App,
+) -> bool {
+    match capture::mode(cx) {
+        Some(capture::CaptureMode::Raw) => return capture::deliver(button, kind, identity, cx),
+        Some(capture::CaptureMode::Calibrated) => {
+            let translated = bindings::translate_physical(button, &identity);
+            return capture::deliver(translated, kind, identity, cx);
+        }
+        None => {}
+    }
+    let translated = bindings::translate_physical(button, &identity);
+    if let Some(input) = bindings::input(translated, kind) {
+        dispatch_input(input, cx);
+    }
+    false
+}
+
 /// Route one input inside `window`: the matching action when the focused
 /// element handles it, otherwise the keyboard/focus translation.
 pub fn route_in_window(input: GamepadInput, window: &mut Window, cx: &mut App) {
+    set_last_input_source(InputSource::Controller);
     let action = action_for(input);
     if window.is_action_available(action.as_ref(), cx) {
         window.dispatch_action(action, cx);
@@ -701,24 +836,20 @@ pub fn route_in_window(input: GamepadInput, window: &mut Window, cx: &mut App) {
     }
     match input {
         GamepadInput::Guide => crate::toggle_big_picture(cx),
-        GamepadInput::Up | GamepadInput::Left => {
-            let key = if input == GamepadInput::Up {
-                "up"
-            } else {
-                "left"
+        GamepadInput::Up | GamepadInput::Down | GamepadInput::Left | GamepadInput::Right => {
+            let (key, dir, forward) = match input {
+                GamepadInput::Up => ("up", irori_ui::focus_zones::Direction::Up, false),
+                GamepadInput::Down => ("down", irori_ui::focus_zones::Direction::Down, true),
+                GamepadInput::Left => ("left", irori_ui::focus_zones::Direction::Left, false),
+                GamepadInput::Right => ("right", irori_ui::focus_zones::Direction::Right, true),
+                _ => unreachable!(),
             };
-            if !press(window, key, cx) {
-                window.focus_prev(cx);
-            }
-        }
-        GamepadInput::Down | GamepadInput::Right => {
-            let key = if input == GamepadInput::Down {
-                "down"
-            } else {
-                "right"
-            };
-            if !press(window, key, cx) {
-                window.focus_next(cx);
+            if !press(window, key, cx) && !irori_ui::focus_zones::route_direction(dir, window, cx) {
+                if forward {
+                    window.focus_next(cx);
+                } else {
+                    window.focus_prev(cx);
+                }
             }
         }
         GamepadInput::Confirm => activate(window, cx),
@@ -730,16 +861,20 @@ pub fn route_in_window(input: GamepadInput, window: &mut Window, cx: &mut App) {
         GamepadInput::Alt => {
             press(window, "ctrl-enter", cx);
         }
-        GamepadInput::Menu => {
+        GamepadInput::Menu | GamepadInput::Search => {
             press(window, "ctrl-k", cx);
         }
         GamepadInput::PrevPage => {
-            if !press(window, "pageup", cx) {
+            if window.is_action_available(&irori_ui::focus_zones::PrevTab, cx) {
+                window.dispatch_action(Box::new(irori_ui::focus_zones::PrevTab), cx);
+            } else if !press(window, "pageup", cx) {
                 window.focus_prev(cx);
             }
         }
         GamepadInput::NextPage => {
-            if !press(window, "pagedown", cx) {
+            if window.is_action_available(&irori_ui::focus_zones::NextTab, cx) {
+                window.dispatch_action(Box::new(irori_ui::focus_zones::NextTab), cx);
+            } else if !press(window, "pagedown", cx) {
                 window.focus_next(cx);
             }
         }
@@ -886,6 +1021,45 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn shoulders_switch_desktop_tabs_when_available(cx: &mut TestAppContext) {
+        struct Tabbed {
+            focus: FocusHandle,
+            tab: usize,
+        }
+        impl Render for Tabbed {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .track_focus(&self.focus)
+                    .on_action(
+                        cx.listener(|this, _: &irori_ui::focus_zones::PrevTab, _, _| {
+                            this.tab = this.tab.saturating_sub(1);
+                        }),
+                    )
+                    .on_action(
+                        cx.listener(|this, _: &irori_ui::focus_zones::NextTab, _, _| {
+                            this.tab += 1;
+                        }),
+                    )
+                    .child("Tabbed")
+            }
+        }
+        let window = cx.add_window(|window, cx| {
+            let focus = cx.focus_handle();
+            focus.focus(window, cx);
+            Tabbed { focus, tab: 0 }
+        });
+        cx.run_until_parked();
+        cx.update_window(window.into(), |_, window, cx| {
+            route_in_window(GamepadInput::NextPage, window, cx);
+            route_in_window(GamepadInput::NextPage, window, cx);
+            route_in_window(GamepadInput::PrevPage, window, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(window.update(cx, |t, _, _| t.tab).unwrap(), 1);
+    }
+
+    #[gpui_kit::test]
     fn holding_the_button_shows_its_hint_then_opens_big_picture(cx: &mut TestAppContext) {
         use std::time::Duration;
         cx.executor().allow_parking();
@@ -898,9 +1072,16 @@ mod tests {
         let model = cx.update(|cx| {
             let model = cx.new(|_| GamepadModel::default());
             let (tx, _rx) = futures::channel::mpsc::unbounded();
+            let capture_flag = capture::state(cx).active_flag();
             cx.set_global(GamepadGlobal {
                 model: model.clone(),
-                shared: Arc::new(SharedConfig::new(false, 300, 50, Chords::default())),
+                shared: Arc::new(SharedConfig::new(
+                    false,
+                    300,
+                    50,
+                    Chords::default(),
+                    capture_flag,
+                )),
                 tx,
             });
             model

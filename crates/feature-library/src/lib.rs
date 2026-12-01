@@ -31,7 +31,6 @@ mod dialogs;
 mod filter;
 mod filters_panel;
 pub mod format;
-mod greeting;
 mod grid;
 mod groups;
 mod i18n;
@@ -61,8 +60,9 @@ pub use dialogs::fields::open_fields_dialog;
 pub use dialogs::folder::open_add_folder_dialog;
 pub use dialogs::lutris::open_lutris_installer;
 pub use dialogs::metadata::open_metadata_dialog;
-pub use dialogs::sideload::open_add_game_dialog;
-pub use dialogs::sideload::open_play_as_pc_game_dialog;
+pub use dialogs::sideload::{
+    open_add_game_dialog, open_play_as_pc_game_dialog, open_sideload_dialog_for_path,
+};
 pub use dialogs::smart::open_smart_category_editor;
 pub use dialogs::steamgrid::open_art_picker_dialog;
 pub use dialogs::views::{open_manage_views_dialog, open_save_view_dialog};
@@ -505,6 +505,27 @@ pub fn set_library_layout(layout: irori_core::settings::LibraryLayout, cx: &mut 
             .update_app(|s| s.ui.library_layout = layout)
     })
     .detach();
+}
+
+/// Pending request to open the Look popover as soon as the library view mounts.
+struct PendingOpenLook(bool);
+impl Global for PendingOpenLook {}
+
+pub(crate) fn take_pending_open_look(cx: &mut App) -> bool {
+    if !cx.has_global::<PendingOpenLook>() {
+        return false;
+    }
+    std::mem::replace(&mut cx.global_mut::<PendingOpenLook>().0, false)
+}
+
+/// Navigate to the Library screen and open its Look popover.
+pub fn open_look(cx: &mut App) {
+    if let Some(view) = view::remove::active_library(cx) {
+        view.update(cx, |v, cx| v.open_look_popover(cx));
+    } else {
+        cx.set_global(PendingOpenLook(true));
+    }
+    irori_ui::navigate(irori_ui::Route::Library, cx);
 }
 
 /// Show an error notification in `window`.

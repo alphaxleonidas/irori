@@ -98,6 +98,12 @@ pub struct UserData {
         skip_serializing_if = "crate::field_rules::FieldRules::is_empty"
     )]
     pub field_rules: crate::field_rules::FieldRules,
+    /// Non-installed games the user explicitly follows in News.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub news_followed: BTreeSet<String>,
+    /// Games the user muted from the unified News feed.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub news_muted: BTreeSet<String>,
 }
 
 /// A playtime record's length in seconds.
@@ -135,8 +141,8 @@ fn edit_overrides(d: &mut UserData, key: &str, f: impl FnOnce(&mut GameOverrides
 /// Most stars a game can be rated.
 pub const MAX_RATING: u8 = 5;
 
-/// The favourite, hidden, category and play-status values some games had,
-/// to put back exactly when a bulk edit is undone.
+/// The favourite, hidden, category, play-status and override values some games
+/// had, to put back exactly when a bulk edit is undone.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BulkSnapshot {
     keys: Vec<String>,
@@ -150,6 +156,8 @@ pub struct BulkSnapshot {
     smart_excluded: BTreeMap<String, BTreeSet<String>>,
     play_status: BTreeMap<String, PlayStatusRecord>,
     status_history: StatusHistory,
+    /// Per-game metadata and art overrides among `keys`.
+    overrides: BTreeMap<String, GameOverrides>,
 }
 
 impl BulkSnapshot {
@@ -160,6 +168,13 @@ impl BulkSnapshot {
 
     pub fn is_empty(&self) -> bool {
         self.keys.is_empty()
+    }
+
+    fn first_game_id(&self) -> Option<GameId> {
+        self.keys.iter().find_map(|key| {
+            let (runner, app) = key.split_once(':')?;
+            Some(GameId::new(irori_core::Runner::from_id(runner)?, app))
+        })
     }
 }
 
@@ -200,6 +215,8 @@ impl UserData {
             &mut self.favourites,
             &mut self.hidden,
             &mut self.recent_dismissed,
+            &mut self.news_followed,
+            &mut self.news_muted,
         ] {
             if set.remove(from) {
                 set.insert(to.to_string());
@@ -271,7 +288,12 @@ impl UserData {
     /// copy's favourite or hidden flag, the status set last, the first
     /// rating.
     pub fn share_between(&mut self, keys: &[String]) {
-        for set in [&mut self.favourites, &mut self.hidden] {
+        for set in [
+            &mut self.favourites,
+            &mut self.hidden,
+            &mut self.news_followed,
+            &mut self.news_muted,
+        ] {
             if keys.iter().any(|k| set.contains(k)) {
                 set.extend(keys.iter().cloned());
             }
@@ -440,6 +462,10 @@ impl UserData {
                 .iter()
                 .filter_map(|k| Some((k.clone(), self.status_history.get(k)?.clone())))
                 .collect(),
+            overrides: keys
+                .iter()
+                .filter_map(|k| Some((k.clone(), self.overrides.get(k)?.clone())))
+                .collect(),
             keys,
         }
     }
@@ -506,6 +532,14 @@ impl UserData {
                 }
                 None => {
                     self.status_history.remove(key);
+                }
+            }
+            match snap.overrides.get(key) {
+                Some(o) => {
+                    self.overrides.insert(key.clone(), o.clone());
+                }
+                None => {
+                    self.overrides.remove(key);
                 }
             }
         }
@@ -959,6 +993,30 @@ impl UserDataService {
         self.update(Some(id), |d| toggle(&mut d.hidden, &keys, on));
     }
 
+    /// Follow or unfollow a game (every copy of its entry) in News.
+    pub fn set_news_followed(&self, id: &GameId, on: bool) {
+        let keys = self.keys_with_copies(std::slice::from_ref(id));
+        self.update(Some(id), |d| {
+            toggle(&mut d.news_followed, &keys, on);
+            if on {
+                toggle(&mut d.news_muted, &keys, false);
+            }
+        });
+        self.bus.emit(Event::NewsChanged);
+    }
+
+    /// Mute or unmute a game (every copy of its entry) in the unified News feed.
+    pub fn set_news_muted(&self, id: &GameId, on: bool) {
+        let keys = self.keys_with_copies(std::slice::from_ref(id));
+        self.update(Some(id), |d| {
+            toggle(&mut d.news_muted, &keys, on);
+            if on {
+                toggle(&mut d.news_followed, &keys, false);
+            }
+        });
+        self.bus.emit(Event::NewsChanged);
+    }
+
     pub fn set_category(&self, id: &GameId, category: &str, on: bool) {
         self.update(Some(id), |d| {
             let set = d.categories.entry(category.to_string()).or_default();
@@ -1103,7 +1161,15 @@ impl UserDataService {
 
     /// Put games back as [`Self::capture`] saw them.
     pub fn restore(&self, snap: &BulkSnapshot) {
-        self.update(None, |d| d.restore(snap));
+        let mut overrides_changed = false;
+        self.update(None, |d| {
+            let before = d.overrides.clone();
+            d.restore(snap);
+            overrides_changed = d.overrides != before;
+        });
+        if overrides_changed && let Some(id) = snap.first_game_id() {
+            self.bus.emit(Event::GameChanged(id));
+        }
     }
 
     /// Write one of a game's notes on `day`: the note of `entry.id`, or a
@@ -2151,5 +2217,55 @@ mod tests {
         d.restore(&before);
         assert!(d.smart_categories["s-souls"].included_games.is_empty());
         assert!(d.smart_categories["s-souls"].excluded_games.is_empty());
+    }
+
+    #[test]
+    fn bulk_snapshot_restores_metadata_overrides() {
+        let mut d = UserData::default();
+        let a = GameId::new(irori_core::Runner::Gog, "1");
+        let b = GameId::new(irori_core::Runner::Gog, "2");
+        let untouched = GameId::new(irori_core::Runner::Gog, "3");
+        d.overrides.insert(
+            a.key(),
+            GameOverrides {
+                developer: Some("Supergiant".into()),
+                genres: Some(vec!["Action".into()]),
+                ..Default::default()
+            },
+        );
+        d.overrides.insert(
+            untouched.key(),
+            GameOverrides {
+                developer: Some("Valve".into()),
+                ..Default::default()
+            },
+        );
+
+        let before = d.capture(&[a.clone(), b.clone()]);
+        let edit = irori_core::MetadataEdit {
+            developer: Some(Some("New Studio".into())),
+            publisher: Some(Some("New Pub".into())),
+            genres: Some(Some(vec!["RPG".into()])),
+        };
+        edit_overrides(&mut d, &a.key(), |o| edit.apply(o));
+        edit_overrides(&mut d, &b.key(), |o| edit.apply(o));
+        assert_eq!(
+            d.overrides[&a.key()].developer.as_deref(),
+            Some("New Studio")
+        );
+        assert_eq!(d.overrides[&b.key()].publisher.as_deref(), Some("New Pub"));
+
+        d.restore(&before);
+        assert_eq!(
+            d.overrides[&a.key()].developer.as_deref(),
+            Some("Supergiant")
+        );
+        assert_eq!(d.overrides[&a.key()].publisher, None);
+        assert_eq!(d.overrides[&a.key()].genres, Some(vec!["Action".into()]));
+        assert!(!d.overrides.contains_key(&b.key()));
+        assert_eq!(
+            d.overrides[&untouched.key()].developer.as_deref(),
+            Some("Valve")
+        );
     }
 }

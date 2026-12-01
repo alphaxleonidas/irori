@@ -90,7 +90,7 @@ impl FieldSection {
             FieldSection::Gpu => "settings.section.gpu",
             FieldSection::Launch => "settings.section.launch",
             FieldSection::CloudSaves => "settings.section.game_saves",
-            FieldSection::Saves => "settings.section.saves",
+            FieldSection::Saves => "settings.page.backup",
             FieldSection::Artwork => "settings.section.artwork",
             FieldSection::Controller => "settings.section.controller",
         }
@@ -208,14 +208,16 @@ pub enum CustomKind {
     ToolVersion(DxTool),
     /// Base font size slider (interface zoom).
     FontSize,
-    /// Library cover size slider.
-    TileSize,
     /// Accent colour picker, with the theme's or system's accent as default.
     AccentColor,
     /// Interface typeface from the installed font families.
     FontFamily,
     /// A 0 to 100 percent slider.
     Percent,
+    /// Download speed cap in KB/s with quick speed preset chips.
+    DownloadSpeed,
+    /// Network connectivity mode as a 3-way segmented control with live mode hint.
+    NetworkMode,
 }
 
 /// Rows rendered by a self-contained panel (status plus actions) instead of
@@ -248,7 +250,7 @@ pub enum PanelKind {
     Replay,
     /// Per-game Performance HUD overrides (MangoHud on Linux, Metal HUD on macOS).
     PerformanceHud,
-    /// OptiScaler upscaling bridge (global defaults in Game defaults, per-game panel in Performance).
+    /// Per-game OptiScaler upscaling bridge in a game's Performance section.
     Optiscaler,
     /// Sunshine: found or not, its login, syncing now, the last sync.
     Sunshine,
@@ -269,14 +271,16 @@ pub enum PanelKind {
     QuickLaunch,
     /// Named folders games install into, and moving their games.
     LibraryFolders,
+    /// Shortcut card opening the live Library -> Look popover.
+    LibraryLookShortcut,
+    /// Toggle chips controlling which extra details appear on achievement unlock cards.
+    AchievementDetails,
 }
 
 /// One-shot maintenance commands listed alongside fields.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ActionKind {
-    ClearCaches,
     ResetSettings,
-    OpenLogsFolder,
     ImportHeroic,
     ImportLutris,
     ImportBottles,
@@ -320,8 +324,10 @@ pub(super) const fn when(path: &'static str, equals: bool, reason: &'static str)
 /// says what is missing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Need {
-    /// Linux: the GPU options set Mesa's, NVIDIA's and lsfg-vk's variables.
+    /// Linux-only feature with a generic message on other operating systems.
     Linux,
+    /// Linux-only GPU picker: points macOS and Windows users to the OS graphics settings.
+    LinuxGpu,
     /// More than one graphics card.
     SeveralGpus,
     /// No graphics card chosen in `iroriGpu` (it replaces this field).
@@ -357,6 +363,10 @@ impl Need {
         let probing = "settings.needs.probing";
         match self {
             Need::Linux => match cx.host {
+                HostPlatform::Linux => None,
+                HostPlatform::Mac | HostPlatform::Windows => Some("settings.needs.linux"),
+            },
+            Need::LinuxGpu => match cx.host {
                 HostPlatform::Linux => None,
                 HostPlatform::Mac => Some("settings.needs.linux_mac"),
                 HostPlatform::Windows => Some("settings.needs.linux_windows"),
@@ -426,6 +436,9 @@ pub struct FieldSpec {
     /// system's own build (Linux on Linux, Mac on macOS); a field shared
     /// with the game defaults shows there too.
     pub native_only: bool,
+    /// Flip the switch's visual state relative to the stored boolean
+    /// (for example a stored `disable*` or `no*` flag shown with a positive label).
+    pub inverted: bool,
 }
 
 impl FieldSpec {
@@ -452,6 +465,7 @@ impl FieldSpec {
             requires: &[],
             needs: &[],
             native_only: false,
+            inverted: false,
         }
     }
 
@@ -492,6 +506,11 @@ impl FieldSpec {
 
     pub(super) const fn native_only(mut self) -> Self {
         self.native_only = true;
+        self
+    }
+
+    pub(super) const fn inverted(mut self) -> Self {
+        self.inverted = true;
         self
     }
 
@@ -587,9 +606,10 @@ impl FieldSpec {
             "iroriGpu" if host == HostPlatform::Windows => return false,
             _ => {}
         }
-        // Legacy showMangohud toggle is superseded by the native Performance HUD
-        // panel; its FieldSpec entry stays registered so preset labels resolve.
-        if self.path == "showMangohud" {
+        // Legacy MangoHud toggles are superseded by the native Performance HUD
+        // panel (which has its own "Start hidden" switch); their FieldSpec
+        // entries stay registered so preset labels resolve.
+        if matches!(self.path, "showMangohud" | "iroriMangohudHidden") {
             return false;
         }
         // Per-game Performance HUD is available on Linux (MangoHud) and macOS
@@ -597,8 +617,12 @@ impl FieldSpec {
         if self.path == "panel.performance-hud" {
             return irori_core::HudBackend::current().is_supported();
         }
-        // DXVK_HUD=fps is Linux-only.
-        if self.path == "showFps" {
+        // DXVK_HUD=fps, StatusNotifier theme tray icons, and broken Linux
+        // anti-cheat override are Linux-only.
+        if matches!(
+            self.path,
+            "showFps" | "iroriGenericTrayIcon" | "allowInstallationBrokenAnticheat"
+        ) {
             return host == HostPlatform::Linux;
         }
         // A portable Irori never adds itself to the Start menu.
@@ -629,6 +653,7 @@ impl FieldSpec {
                     | "enableFsync"
                     | "iroriNtsync"
                     | "enableFSR"
+                    | "maxSharpness"
                     | "enableWineWayland"
                     | "enableHDR"
                     | "enableWoW64"
@@ -664,6 +689,7 @@ impl FieldSpec {
         host != HostPlatform::Windows
             || (self.section != FieldSection::Wine
                 && self.path != "iroriCompatToolsPath"
+                && self.path != "defaultWinePrefixDir"
                 && !matches!(self.path, "enableDXVKFpsLimit" | "DXVKFpsCap"))
     }
 
@@ -705,21 +731,23 @@ impl FieldSpec {
 
     /// Whether every whitespace-separated token of `query` occurs in the
     /// label, help, group, section or tag (in the interface language or in
-    /// English), the keywords or the path (case-insensitive).
+    /// English), the keywords or the path (case- and accent-insensitive).
     pub fn matches(&self, query: &str) -> bool {
-        let mut tokens = query.split_whitespace().peekable();
-        if tokens.peek().is_none() {
+        let folded = irori_services::search::fold(query);
+        if folded.is_empty() {
             return false;
         }
         let haystack = self.haystack();
-        tokens.all(|t| haystack.contains(&t.to_lowercase()))
+        folded.split(' ').all(|t| haystack.contains(t))
     }
 
     fn haystack(&self) -> String {
         let mut s = String::with_capacity(256);
         let mut push = |part: &str| {
-            s.push_str(part);
-            s.push('\n');
+            if !part.is_empty() {
+                s.push_str(part);
+                s.push(' ');
+            }
         };
         let tag = self.tag.map(Label::text).unwrap_or_default();
         for part in [
@@ -750,7 +778,7 @@ impl FieldSpec {
         for k in self.keywords {
             push(k);
         }
-        s.to_lowercase()
+        irori_services::search::fold(&s)
     }
 }
 

@@ -1,8 +1,10 @@
+use std::path::PathBuf;
+
 use anyhow::Context as _;
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::button::ButtonVariant;
 use gpui_kit::component::notification::Notification;
-use gpui_kit::{Context, Task, Window};
+use gpui_kit::{App, Context, Task, Window};
 use irori_core::Paths;
 use irori_core::settings::AppSettings;
 use irori_ui::i18n::{t, t_args};
@@ -11,6 +13,49 @@ use irori_ui::{backend, models};
 use crate::registry::ActionKind;
 
 use super::SettingsForm;
+
+/// Resolve a user-entered directory path, expanding a leading `~` or `~/`.
+pub(super) fn resolve_directory_path(raw: &str) -> Option<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(rest) = trimmed.strip_prefix("~\\") {
+        return Some(irori_core::paths::expand_home(&format!("~/{rest}")));
+    }
+    Some(irori_core::paths::expand_home(trimmed))
+}
+
+/// Open Irori's settings directory in the system file manager, creating it if
+/// needed.
+pub(crate) fn open_config_folder(window: &mut Window, cx: &mut App) {
+    let dir = Paths::get().config.clone();
+    if let Err(e) = std::fs::create_dir_all(&dir) {
+        window.push_notification(
+            Notification::error(format!("{e}")).title(t("settings.error.config_folder")),
+            cx,
+        );
+        return;
+    }
+    cx.open_with_system(&dir);
+}
+
+/// Open an already-configured directory in the system file manager, notifying
+/// if the path does not exist yet.
+pub(crate) fn open_existing_directory(raw: &str, window: &mut Window, cx: &mut App) {
+    let Some(dir) = resolve_directory_path(raw) else {
+        return;
+    };
+    if !dir.is_dir() {
+        window.push_notification(
+            Notification::error(dir.display().to_string())
+                .title(t("settings.error.folder_missing")),
+            cx,
+        );
+        return;
+    }
+    cx.open_with_system(&dir);
+}
 
 impl SettingsForm {
     // ---- actions ----
@@ -22,34 +67,6 @@ impl SettingsForm {
         cx: &mut Context<Self>,
     ) {
         match action {
-            ActionKind::OpenLogsFolder => {
-                let dir = Paths::get().logs_dir();
-                if let Err(e) = std::fs::create_dir_all(&dir) {
-                    window.push_notification(
-                        Notification::error(format!("{e}")).title(t("settings.error.logs_folder")),
-                        cx,
-                    );
-                    return;
-                }
-                cx.open_with_system(&dir);
-            }
-            ActionKind::ClearCaches => {
-                let weak = cx.entity().downgrade();
-                window.open_alert_dialog(cx, move |alert, _, _| {
-                    let weak = weak.clone();
-                    alert
-                        .title(t("settings.clear_caches.title"))
-                        .description(t("settings.clear_caches.description"))
-                        .show_cancel(true)
-                        .cancel_text(t("settings.common.cancel"))
-                        .ok_text(t("settings.clear_caches.confirm"))
-                        .on_ok(move |_, window, cx| {
-                            weak.update(cx, |this, cx| this.clear_caches(window, cx))
-                                .ok();
-                            true
-                        })
-                });
-            }
             ActionKind::ResetSettings => {
                 let weak = cx.entity().downgrade();
                 window.open_alert_dialog(cx, move |alert, _, _| {
@@ -113,29 +130,6 @@ impl SettingsForm {
         })
         .detach();
         cx.notify();
-    }
-
-    fn clear_caches(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.busy.insert(ActionKind::ClearCaches);
-        let task = irori_ui::run(cx, async move {
-            let paths = Paths::get();
-            for dir in [paths.images_dir(), paths.cache.join("stores")] {
-                match tokio::fs::remove_dir_all(&dir).await {
-                    Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                        return Err(e).with_context(|| format!("removing {}", dir.display()));
-                    }
-                    _ => {}
-                }
-            }
-            Ok(())
-        });
-        self.finish_action(
-            ActionKind::ClearCaches,
-            task,
-            "settings.clear_caches.done",
-            window,
-            cx,
-        );
     }
 
     fn reset_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -279,9 +273,6 @@ impl SettingsForm {
                                 cx,
                             );
                             this.reload(window, cx);
-                        }
-                        if action == ActionKind::ClearCaches {
-                            models::refresh_library(true, cx);
                         }
                     }
                     Err(e) => window.push_notification(

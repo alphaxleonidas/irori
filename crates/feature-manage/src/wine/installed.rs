@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 
 use gpui_kit::SharedString;
 use irori_core::{WineInstallation, WineKind};
+use irori_runtime::manager::Release;
 use irori_ui::i18n::t;
 
 /// Where a Wine or Proton build was found.
@@ -43,6 +44,32 @@ impl WineOrigin {
             WineOrigin::System => t("manage.wine.origin.system"),
             WineOrigin::Other => t("manage.wine.origin.other"),
         }
+    }
+}
+
+/// Quick origin filter chip for the Installed pane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OriginFilter {
+    All,
+    Irori,
+    Steam,
+    Other,
+}
+
+impl OriginFilter {
+    /// Whether a discovered build with `origin` passes this filter.
+    pub(crate) fn matches_detected(self, origin: WineOrigin) -> bool {
+        match self {
+            Self::All => true,
+            Self::Irori => origin == WineOrigin::Irori,
+            Self::Steam => origin == WineOrigin::Steam,
+            Self::Other => !matches!(origin, WineOrigin::Irori | WineOrigin::Steam),
+        }
+    }
+
+    /// Whether Irori-managed releases pass this filter.
+    pub(crate) fn includes_managed(self) -> bool {
+        matches!(self, Self::All | Self::Irori)
     }
 }
 
@@ -88,6 +115,32 @@ pub(crate) fn kind_label(kind: WineKind) -> &'static str {
     }
 }
 
+/// Remove installations already represented by `managed` Irori releases so a
+/// Proton build installed into Steam's `compatibilitytools.d` (or Irori's own
+/// tools folder) is not listed twice.
+pub(crate) fn exclude_managed(
+    installs: &[WineInstallation],
+    managed: &[Release],
+) -> Vec<WineInstallation> {
+    let dirs: Vec<&Path> = managed
+        .iter()
+        .filter_map(|r| r.install_dir.as_deref().filter(|d| !d.is_empty()))
+        .map(Path::new)
+        .collect();
+    let bins: Vec<String> = managed
+        .iter()
+        .filter_map(|r| r.installation().map(|w| w.bin))
+        .collect();
+    installs
+        .iter()
+        .filter(|w| {
+            let path = Path::new(&w.bin);
+            !bins.iter().any(|b| b == &w.bin) && !dirs.iter().any(|d| path.starts_with(d))
+        })
+        .cloned()
+        .collect()
+}
+
 /// Installations grouped by origin in display order; empty groups omitted.
 pub(crate) fn group(
     installs: &[WineInstallation],
@@ -109,8 +162,21 @@ pub(crate) fn group(
     groups
 }
 
+/// Replace the user's home directory prefix with `~` for compact display.
+pub(crate) fn shorten_home(path: &str) -> String {
+    let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) else {
+        return path.to_string();
+    };
+    let home = PathBuf::from(home);
+    match Path::new(path).strip_prefix(&home) {
+        Ok(rel) if rel.as_os_str().is_empty() => "~".to_string(),
+        Ok(rel) => format!("~/{}", rel.display()),
+        Err(_) => path.to_string(),
+    }
+}
+
 /// Newest-looking names first: compare digit runs numerically.
-fn natural_desc(a: &str, b: &str) -> std::cmp::Ordering {
+pub(crate) fn natural_desc(a: &str, b: &str) -> std::cmp::Ordering {
     natural_key(b).cmp(&natural_key(a))
 }
 
@@ -198,5 +264,42 @@ mod tests {
         assert_eq!(g[0].1[0].name, "GE-Proton9-20");
         assert_eq!(g[0].1[1].name, "GE-Proton9-9");
         assert_eq!(g[1].0, WineOrigin::System);
+    }
+
+    #[test]
+    fn excludes_managed_install_dirs_including_steam_compat_tools() {
+        let managed = vec![Release {
+            version: "GE-Proton-latest".into(),
+            kind: "GE-Proton".into(),
+            is_installed: Some(true),
+            install_dir: Some("/home/u/.steam/root/compatibilitytools.d/GE-Proton-latest".into()),
+            ..Default::default()
+        }];
+        let installs = vec![
+            w(
+                "GE-Proton-latest",
+                "/home/u/.steam/root/compatibilitytools.d/GE-Proton-latest/proton",
+            ),
+            w(
+                "Proton 9.0",
+                "/home/u/.steam/steam/steamapps/common/Proton 9.0/proton",
+            ),
+        ];
+        let remaining = exclude_managed(&installs, &managed);
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].name, "Proton 9.0");
+    }
+
+    #[test]
+    fn origin_filter_splits_managed_and_detected_groups() {
+        assert!(OriginFilter::All.includes_managed());
+        assert!(OriginFilter::Irori.includes_managed());
+        assert!(!OriginFilter::Steam.includes_managed());
+        assert!(!OriginFilter::Other.includes_managed());
+        assert!(OriginFilter::Steam.matches_detected(WineOrigin::Steam));
+        assert!(!OriginFilter::Steam.matches_detected(WineOrigin::Lutris));
+        assert!(OriginFilter::Other.matches_detected(WineOrigin::Lutris));
+        assert!(OriginFilter::Other.matches_detected(WineOrigin::Custom));
+        assert!(!OriginFilter::Other.matches_detected(WineOrigin::Steam));
     }
 }

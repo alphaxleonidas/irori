@@ -164,14 +164,15 @@ fn isolate_paths() -> std::path::PathBuf {
     root
 }
 
-/// Start a backend over the in-memory store, install the UI layer and wait
-/// until the library model holds the store's games.
-fn start(cx: &mut TestAppContext) -> TestBackend {
+/// Start a backend over `games`, install the UI layer and wait until the
+/// library model holds every game in `games`.
+fn start_with_games(cx: &mut TestAppContext, games: Vec<Arc<GameInfo>>) -> TestBackend {
     let guard = UI_TEST_LOCK.lock();
     let root = isolate_paths();
     let _ = std::fs::remove_dir_all(&root);
     cx.executor().allow_parking();
-    let store: DynStore = MemoryStore::new();
+    let expected = games.len();
+    let store: DynStore = Arc::new(MemoryStore { games });
     let backend = Backend::start_for_tests(move |_, _| vec![store]).expect("backend starts");
     cx.update(|cx| {
         gpui_kit::init(cx);
@@ -181,12 +182,12 @@ fn start(cx: &mut TestAppContext) -> TestBackend {
     loop {
         cx.run_until_parked();
         let len = cx.read(|cx| models(cx).library.read(cx).snapshot.len());
-        if len == 5 {
+        if len == expected {
             break;
         }
         assert!(
             Instant::now() < deadline,
-            "library never loaded ({len} games)"
+            "library never loaded ({len}/{expected} games)"
         );
         std::thread::sleep(Duration::from_millis(10));
     }
@@ -194,6 +195,12 @@ fn start(cx: &mut TestAppContext) -> TestBackend {
         backend,
         _guard: guard,
     }
+}
+
+/// Start a backend over the in-memory store, install the UI layer and wait
+/// until the library model holds the store's games.
+fn start(cx: &mut TestAppContext) -> TestBackend {
+    start_with_games(cx, MemoryStore::new().games.clone())
 }
 
 #[gpui_kit::test]
@@ -763,6 +770,61 @@ impl Store for RemovableStore {
     async fn launch(&self, _: &str, _: &LaunchRequest, _: OpContext) -> Result<LaunchPlan> {
         bail!("not playable")
     }
+}
+
+#[gpui_kit::test]
+fn focus_divider_sits_between_grid_and_details_and_resizes_columns(cx: &mut TestAppContext) {
+    use irori_core::settings::LibraryLayout;
+
+    let _backend = start(cx);
+    let (window, view) = cx
+        .update(|cx| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                        Default::default(),
+                        size(px(1400.), px(900.)),
+                    ))),
+                    ..Default::default()
+                },
+                cx,
+                |window, cx| cx.new(|cx| LibraryView::new(window, cx)),
+            )
+        })
+        .expect("window opens");
+    let settle = |cx: &mut TestAppContext| {
+        for _ in 0..3 {
+            cx.update_window(window, |_, window, cx| {
+                window.refresh();
+                let _ = window.draw(cx);
+            })
+            .unwrap();
+            cx.run_until_parked();
+        }
+    };
+    cx.update(|cx| view.update(cx, |v, cx| v.show_layout_for_test(LibraryLayout::Focus, cx)));
+    settle(cx);
+
+    let (grid, handle, page) = {
+        let mut vcx = gpui_kit::VisualTestContext::from_window(window, cx);
+        (
+            vcx.debug_bounds("library-grid-column")
+                .expect("grid column bounds"),
+            vcx.debug_bounds("library-focus-handle")
+                .expect("focus handle bounds"),
+            vcx.debug_bounds("library-focus-page")
+                .expect("focus page bounds"),
+        )
+    };
+    assert!(
+        handle.size.width >= px(7.5),
+        "Focus divider should have an 8px grab target, got {:?}",
+        handle.size.width
+    );
+    assert!(
+        handle.left() >= grid.right() - px(1.) && handle.right() <= page.left() + px(1.),
+        "Focus divider {handle:?} must sit between grid {grid:?} and page {page:?} without overlapping either"
+    );
 }
 
 #[test]
@@ -1804,6 +1866,115 @@ fn the_view_follows_the_window_width_when_asked(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn continue_playing_caps_at_five_and_scales_without_clipping(cx: &mut TestAppContext) {
+    use irori_core::LibraryTopSection;
+
+    let games: Vec<Arc<GameInfo>> = (1..=8)
+        .map(|i| {
+            Arc::new(
+                GameInfo {
+                    runner: Some(Runner::Gog),
+                    app_name: i.to_string(),
+                    title: format!("Recent Game {i}"),
+                    is_installed: true,
+                    installable: true,
+                    ..Default::default()
+                }
+                .finalize(),
+            )
+        })
+        .collect();
+    let _backend = start_with_games(cx, games);
+    cx.update(|cx| {
+        let m = models(cx).clone();
+        m.settings.update(cx, |s, cx| {
+            let app = Arc::make_mut(&mut s.app);
+            app.library_top_section = LibraryTopSection::RecentlyPlayed;
+            app.max_recent_games = 8;
+            cx.notify();
+        });
+        m.library.update(cx, |l, cx| {
+            let mut u = (*l.user).clone();
+            u.recent = (1..=8)
+                .map(|i| GameId::new(Runner::Gog, i.to_string()).key())
+                .collect();
+            l.user = Arc::new(u);
+            cx.notify();
+        });
+    });
+
+    let open_and_measure = |width_px: f32, expected_count: usize, cx: &mut TestAppContext| {
+        let (window, _view) = cx
+            .update(|cx| {
+                gpui_kit::open_window(
+                    WindowOptions {
+                        window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                            Default::default(),
+                            size(px(width_px), px(900.)),
+                        ))),
+                        ..Default::default()
+                    },
+                    cx,
+                    |window, cx| cx.new(|cx| LibraryView::new(window, cx)),
+                )
+            })
+            .expect("window opens");
+
+        for _ in 0..2 {
+            cx.update_window(window, |_, window, cx| {
+                window.refresh();
+                let _ = window.draw(cx);
+            })
+            .unwrap();
+            cx.run_until_parked();
+        }
+
+        const SELECTORS: [&str; 8] = [
+            "top-card:gog:1",
+            "top-card:gog:2",
+            "top-card:gog:3",
+            "top-card:gog:4",
+            "top-card:gog:5",
+            "top-card:gog:6",
+            "top-card:gog:7",
+            "top-card:gog:8",
+        ];
+        let mut vcx = gpui_kit::VisualTestContext::from_window(window, cx);
+        let mut bounds = Vec::new();
+        for (ix, &sel) in SELECTORS.iter().enumerate() {
+            let b = vcx.debug_bounds(sel);
+            if ix < expected_count {
+                bounds.push(
+                    b.unwrap_or_else(|| panic!("expected {sel} to render at width {width_px}px")),
+                );
+            } else {
+                assert!(
+                    b.is_none(),
+                    "did not expect {sel} to render at width {width_px}px (cap {expected_count})"
+                );
+            }
+        }
+        let last = bounds.last().expect("at least one card");
+        assert!(
+            last.right() <= px(width_px),
+            "last card clipped past right edge at {width_px}px: {last:?}"
+        );
+        assert!(
+            bounds[0].size.width > bounds[1].size.width,
+            "first card should stay featured at {width_px}px: {:?}",
+            bounds.iter().map(|b| b.size.width).collect::<Vec<_>>()
+        );
+    };
+
+    // Ultrawide: caps at 5 cards and fills the row cleanly without clipping.
+    open_and_measure(3200.0, 5, cx);
+    // Medium laptop width: steps down to 4 cards cleanly.
+    open_and_measure(1080.0, 4, cx);
+    // Narrow split-screen width: steps down to 3 cards cleanly.
+    open_and_measure(760.0, 3, cx);
+}
+
+#[gpui_kit::test]
 fn the_art_picker_offers_vndb_while_it_is_on(cx: &mut TestAppContext) {
     use crate::dialogs::steamgrid::{ArtKind, ArtPicker, ArtSource};
 
@@ -2045,6 +2216,7 @@ fn slim_toolbar_look_popover_and_background_fits_unclipped(cx: &mut TestAppConte
     {
         let mut vcx = gpui_kit::VisualTestContext::from_window(window, cx);
         assert!(vcx.debug_bounds("look-section-focus-size").is_some());
+        assert!(vcx.debug_bounds("look-section-focus-columns").is_some());
         assert!(vcx.debug_bounds("look-section-tile-size").is_none());
         assert!(vcx.debug_bounds("look-section-columns").is_none());
     }
@@ -2270,12 +2442,14 @@ fn saved_views_stay_in_palette_and_tabs_auto_save_visualization_per_tab(cx: &mut
 }
 
 #[gpui_kit::test]
-fn filters_more_section_collapses_by_default_and_auto_expands_when_active(cx: &mut TestAppContext) {
+fn filters_popover_shows_hidden_directly_without_released_or_more_accordion(
+    cx: &mut TestAppContext,
+) {
     use crate::filters_panel::{FilterModel, FiltersPanel};
 
     let _backend = start(cx);
     let model = cx.update(|cx| cx.new(|_| FilterModel::new(crate::filter::ViewFilter::default())));
-    let (window, panel) = cx
+    let (window, _panel) = cx
         .update(|cx| {
             gpui_kit::open_window(
                 WindowOptions {
@@ -2306,23 +2480,70 @@ fn filters_more_section_collapses_by_default_and_auto_expands_when_active(cx: &m
     };
     draw(cx);
 
-    // Collapsed by default when no secondary filters are active.
+    // Hidden games renders directly without a More filters accordion, and
+    // Released plus previously trimmed sections stay absent.
     {
         let mut vcx = gpui_kit::VisualTestContext::from_window(window, cx);
-        assert!(vcx.debug_bounds("library-filters-more-toggle").is_some());
-        assert!(vcx.debug_bounds("library-filters-more-body").is_none());
-    }
+        assert!(
+            vcx.debug_bounds("library-filters-more-toggle").is_none(),
+            "More filters toggle must be removed"
+        );
+        assert!(
+            vcx.debug_bounds("library-filters-more-body").is_none(),
+            "More filters accordion body must be removed"
+        );
+        for selector in ["released-0", "released-1", "released-2", "released-3"] {
+            assert!(
+                vcx.debug_bounds(selector).is_none(),
+                "Released segment {selector} must be removed from Filters popover"
+            );
+        }
+        assert!(
+            vcx.debug_bounds("hidden-0").is_some(),
+            "Hidden games Hide segment must render directly"
+        );
+        let show_hidden = vcx
+            .debug_bounds("hidden-1")
+            .expect("Hidden games Show segment must render directly");
+        assert!(
+            vcx.debug_bounds("hidden-2").is_some(),
+            "Hidden games Only segment must render directly"
+        );
+        // Removed sections must not appear in the Filters popover.
+        assert!(vcx.debug_bounds("game-mode-coop").is_none());
+        assert!(vcx.debug_bounds("controller-Full").is_none());
+        assert!(vcx.debug_bounds("age-0").is_none());
 
-    // Setting a secondary filter with a very long Developer name auto-expands
-    // More filters and truncates the chip cleanly inside the popover width.
-    const LONG_DEV: &str =
-        "Super Extremely Long Independent Game Development Studio International Entertainment Corp";
-    const LONG_DEV_SELECTOR: &str = "developer-super extremely long independent game development studio international entertainment corp";
+        // Clicking Hidden games: Show works directly without expanding anything.
+        vcx.simulate_click(show_hidden.center(), Default::default());
+    }
+    draw(cx);
+    assert_eq!(
+        cx.read_entity(&model, |m, _| m.filter().hidden),
+        crate::filter::HiddenMode::Show,
+    );
+
+    // A very long Steam tag truncates cleanly inside the popover width, and
+    // activating legacy filter fields (including Released) never resurfaces
+    // Released controls or a More filters accordion.
+    const LONG_TAG: &str =
+        "Super Extremely Long Independent Action Adventure Steam Store Tag International Edition";
+    const LONG_TAG_SELECTOR: &str =
+        "tag-superextremelylongindependentactionadventuresteamstoretaginternationaledition";
+    assert_eq!(
+        format!("tag-{}", irori_services::search::tag_key(LONG_TAG)),
+        LONG_TAG_SELECTOR
+    );
     cx.update(|cx| {
         model.update(cx, |m, cx| {
             m.update(
                 |f| {
-                    f.developers.insert(LONG_DEV.into());
+                    f.released = crate::filter::ReleaseWindow::ThisYear;
+                    f.tags.insert(LONG_TAG.into());
+                    f.favourites_only = true;
+                    f.offline_only = true;
+                    f.developers.insert("Valve".into());
+                    f.publishers.insert("Devolver".into());
                 },
                 cx,
             );
@@ -2334,102 +2555,18 @@ fn filters_more_section_collapses_by_default_and_auto_expands_when_active(cx: &m
         let panel_bounds = vcx
             .debug_bounds("library-filters-panel")
             .expect("filters panel rendered");
-        assert!(
-            vcx.debug_bounds("library-filters-more-body").is_some(),
-            "active secondary filter must auto-expand More filters"
-        );
         let chip_bounds = vcx
-            .debug_bounds(LONG_DEV_SELECTOR)
-            .expect("long developer chip rendered");
+            .debug_bounds(LONG_TAG_SELECTOR)
+            .expect("long tag chip rendered");
         assert!(
             chip_bounds.right() <= panel_bounds.right(),
-            "long developer chip must not overflow popover: chip={chip_bounds:?} panel={panel_bounds:?}"
+            "long tag chip must not overflow popover: chip={chip_bounds:?} panel={panel_bounds:?}"
         );
-    }
-
-    // Unchecking the last secondary filter keeps More filters open so it does
-    // not slam shut under the user's cursor while editing.
-    cx.update(|cx| {
-        model.update(cx, |m, cx| {
-            m.update(|f| f.developers.clear(), cx);
-        });
-    });
-    draw(cx);
-    {
-        let mut vcx = gpui_kit::VisualTestContext::from_window(window, cx);
-        assert!(
-            vcx.debug_bounds("library-filters-more-body").is_some(),
-            "More filters must stay open while the user edits secondary filters"
-        );
-        let toggle = vcx
-            .debug_bounds("library-filters-more-toggle")
-            .expect("More filters toggle rendered");
-        vcx.simulate_click(toggle.center(), Default::default());
-    }
-    draw(cx);
-    {
-        let mut vcx = gpui_kit::VisualTestContext::from_window(window, cx);
-        assert!(
-            vcx.debug_bounds("library-filters-more-body").is_none(),
-            "clicking More filters toggle collapses it"
-        );
-    }
-
-    // Tags is a primary filter now, so activating it must NOT expand More filters.
-    cx.update(|cx| {
-        model.update(cx, |m, cx| {
-            m.update(
-                |f| {
-                    f.tags.insert("Roguelike".into());
-                },
-                cx,
-            );
-        });
-    });
-    draw(cx);
-    {
-        let mut vcx = gpui_kit::VisualTestContext::from_window(window, cx);
-        assert!(
-            vcx.debug_bounds("library-filters-more-body").is_none(),
-            "primary Tags filter must leave More filters collapsed"
-        );
-    }
-
-    // Activating a new secondary filter (Show only: Offline) auto-expands
-    // More filters again even after a manual collapse.
-    cx.update(|cx| {
-        model.update(cx, |m, cx| {
-            m.update(
-                |f| {
-                    f.offline_only = true;
-                },
-                cx,
-            );
-        });
-    });
-    draw(cx);
-    {
-        let mut vcx = gpui_kit::VisualTestContext::from_window(window, cx);
-        assert!(
-            vcx.debug_bounds("library-filters-more-body").is_some(),
-            "newly activated secondary filter must re-expand More filters"
-        );
-    }
-
-    // Resetting state after clearing returns More filters to collapsed.
-    cx.update(|cx| {
-        panel.update(cx, |p, _| p.reset_more_open());
-        model.update(cx, |m, cx| {
-            m.update(crate::filter::ViewFilter::reset_filters, cx)
-        });
-    });
-    draw(cx);
-    {
-        let mut vcx = gpui_kit::VisualTestContext::from_window(window, cx);
-        assert!(
-            vcx.debug_bounds("library-filters-more-body").is_none(),
-            "clearing and resetting collapses More filters"
-        );
+        assert!(vcx.debug_bounds("library-filters-more-toggle").is_none());
+        assert!(vcx.debug_bounds("library-filters-more-body").is_none());
+        assert!(vcx.debug_bounds("released-0").is_none());
+        assert!(vcx.debug_bounds("released-1").is_none());
+        assert!(vcx.debug_bounds("hidden-0").is_some());
     }
 }
 
@@ -2491,14 +2628,10 @@ fn look_popover_slider_clearance_and_single_line_segments(cx: &mut TestAppContex
         "slider must leave clearance on right edge too: wrap={slider_wrap:?} body={body:?}"
     );
 
-    // Top of page (4 segments) stays on one horizontal line and uses proportional
-    // width so longer labels ("Favourites") get more room than short ones ("Off").
-    let top_ids = [
-        "look-top-recent",
-        "look-top-installed",
-        "look-top-favourites",
-        "look-top-none",
-    ];
+    // Top of page (3 segments: Continue, Favourites, Off) stays on one
+    // horizontal line and omits the redundant Installed option.
+    assert!(vcx.debug_bounds("look-top-installed").is_none());
+    let top_ids = ["look-top-recent", "look-top-favourites", "look-top-none"];
     let top_bounds: Vec<_> = top_ids
         .iter()
         .map(|id| vcx.debug_bounds(id).expect(id))
@@ -2518,7 +2651,7 @@ fn look_popover_slider_clearance_and_single_line_segments(cx: &mut TestAppContex
         "Top of page segments must stay within Look panel"
     );
     assert!(
-        top_bounds[2].size.width > top_bounds[3].size.width,
+        top_bounds[1].size.width > top_bounds[2].size.width,
         "Favourites should receive more width than Off with flex_auto: {top_bounds:?}"
     );
 
@@ -2550,9 +2683,7 @@ fn look_popover_slider_clearance_and_single_line_segments(cx: &mut TestAppContex
 }
 
 #[gpui_kit::test]
-fn sideload_dialog_renders_quick_bar_and_two_detail_tabs(cx: &mut TestAppContext) {
-    use crate::dialogs::sideload::DetailsTab;
-
+fn sideload_dialog_renders_split_preview_and_collapsible_sections(cx: &mut TestAppContext) {
     let _backend = start(cx);
     let (window, dialog) = cx
         .update(|cx| {
@@ -2560,7 +2691,7 @@ fn sideload_dialog_renders_quick_bar_and_two_detail_tabs(cx: &mut TestAppContext
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(Bounds::new(
                         Default::default(),
-                        size(px(900.), px(900.)),
+                        size(px(960.), px(900.)),
                     ))),
                     ..Default::default()
                 },
@@ -2579,38 +2710,179 @@ fn sideload_dialog_renders_quick_bar_and_two_detail_tabs(cx: &mut TestAppContext
     };
     draw(cx);
 
+    // Quick import bar, live Library preview panel, and Fetch art button are
+    // visible immediately; Compatibility and Launch & details stay collapsed.
     {
         let mut vcx = gpui_kit::VisualTestContext::from_window(window, cx);
         assert!(vcx.debug_bounds("sideload-quick-bar").is_some());
-        assert!(vcx.debug_bounds("sideload-panel-artwork").is_none());
+        assert!(vcx.debug_bounds("sideload-panel-artwork").is_some());
+        assert!(
+            vcx.debug_bounds("sideload-fetch-art").is_some(),
+            "Add game dialog must expose the explicit Fetch art button"
+        );
         assert!(vcx.debug_bounds("sideload-panel-details").is_none());
+        if irori_core::HostPlatform::current() != irori_core::HostPlatform::Windows {
+            assert!(vcx.debug_bounds("sideload-compatibility-card").is_some());
+        }
     }
 
-    // Expanding More details defaults to the Artwork tab.
+    // Expanding Compatibility reveals the Wine/Proton & Prefix controls on non-Windows hosts.
+    if irori_core::HostPlatform::current() != irori_core::HostPlatform::Windows {
+        cx.update(|cx| dialog.update(cx, |d, cx| d.toggle_compat_for_test(true, cx)));
+        draw(cx);
+        let mut vcx = gpui_kit::VisualTestContext::from_window(window, cx);
+        assert!(vcx.debug_bounds("sideload-compatibility-body").is_some());
+    }
+
+    // Expanding Launch & details reveals the full-width environment variables input
+    // alongside launch arguments and metadata while keeping the live preview visible.
     cx.update(|cx| dialog.update(cx, |d, cx| d.toggle_more_for_test(true, cx)));
     draw(cx);
     {
         let mut vcx = gpui_kit::VisualTestContext::from_window(window, cx);
         assert!(vcx.debug_bounds("sideload-panel-artwork").is_some());
-        assert!(vcx.debug_bounds("sideload-panel-details").is_none());
-    }
-
-    // Switching to Details & Launch swaps cleanly to the details form.
-    cx.update(|cx| {
-        dialog.update(cx, |d, cx| {
-            d.set_details_tab_for_test(DetailsTab::Details, cx)
-        })
-    });
-    draw(cx);
-    {
-        let mut vcx = gpui_kit::VisualTestContext::from_window(window, cx);
-        assert!(vcx.debug_bounds("sideload-panel-artwork").is_none());
         assert!(vcx.debug_bounds("sideload-panel-details").is_some());
+        let env_bounds = vcx
+            .debug_bounds("sideload-env-vars")
+            .expect("Environment variables field must render in Launch & details");
+        let details_bounds = vcx
+            .debug_bounds("sideload-panel-details")
+            .expect("Details panel bounds");
         assert!(
-            vcx.debug_bounds("sideload-fetch-art").is_some(),
-            "Add game dialog must expose the explicit Fetch art button"
+            env_bounds.size.width > details_bounds.size.width * 0.75,
+            "Environment variables input should span full form width without a Category column"
         );
     }
+
+    // Setting environment variables updates cleanly without panic.
+    cx.update_window(window, |_, window, cx| {
+        dialog.update(cx, |d, cx| {
+            d.set_env_vars_for_test("PROTON_ENABLE_NVAPI=1 MANGOHUD=1", window, cx);
+        });
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn sideload_dialog_steam_art_miss_flashes_find_online_and_opens_web_first(cx: &mut TestAppContext) {
+    use crate::dialogs::steamgrid::{ArtKind, ArtPicker, ArtSource};
+    use gpui_kit::component::WindowExt as _;
+
+    let _backend = start(cx);
+    let opts = || WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+            Default::default(),
+            size(px(900.), px(900.)),
+        ))),
+        ..Default::default()
+    };
+    let (window, dialog) = cx
+        .update(|cx| {
+            gpui_kit::open_window(opts(), cx, |w, cx| {
+                cx.new(|cx| SideloadDialog::with_app(None, None, w, cx))
+            })
+        })
+        .expect("window opens");
+    let draw = |w, cx: &mut TestAppContext| {
+        cx.update_window(w, |_, w, cx| {
+            w.refresh();
+            let _ = w.draw(cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+    };
+    let flash =
+        |cx: &mut TestAppContext| cx.read(|cx| dialog.read(cx).find_online_flash_for_test());
+    draw(window, cx);
+    assert_eq!(flash(cx), None);
+    assert!(
+        gpui_kit::VisualTestContext::from_window(window, cx)
+            .debug_bounds("sideload-panel-artwork")
+            .is_some()
+    );
+
+    // Steam miss flashes Find online buttons in the Artwork panel and notifies.
+    cx.update_window(window, |_, w, cx| {
+        dialog.update(cx, |d, cx| {
+            d.apply_fetch_art_result("Obscure Fan Game", Ok(None), w, cx);
+        });
+        assert_eq!(w.notifications(cx).len(), 1);
+    })
+    .unwrap();
+    draw(window, cx);
+    assert_eq!(flash(cx), Some(1));
+    {
+        let mut vcx = gpui_kit::VisualTestContext::from_window(window, cx);
+        assert!(vcx.debug_bounds("sideload-panel-artwork").is_some());
+        assert!(vcx.debug_bounds("find-cover").is_some());
+        assert!(vcx.debug_bounds("find-background").is_some());
+    }
+
+    // Missing again replays the flash with a new sequence number.
+    cx.update_window(window, |_, w, cx| {
+        dialog.update(cx, |d, cx| {
+            d.apply_fetch_art_result("Unlisted", Ok(None), w, cx);
+        });
+        // Dismiss stacked top-right toasts so they do not occlude cover art actions.
+        w.clear_notifications(cx);
+    })
+    .unwrap();
+    cx.background_executor.advance_clock(Duration::from_secs(1));
+    draw(window, cx);
+    assert_eq!(flash(cx), Some(2));
+    {
+        let mut vcx = gpui_kit::VisualTestContext::from_window(window, cx);
+        assert!(vcx.debug_bounds("sideload-panel-artwork").is_some());
+        let btn = vcx.debug_bounds("find-cover").expect("Find online button");
+        vcx.simulate_click(btn.center(), Default::default());
+    }
+    draw(window, cx);
+
+    // Clicking Find online clears the flash and opens Web-first with only Web + SteamGridDB.
+    assert_eq!(flash(cx), None);
+    let picker = cx
+        .read(|cx| dialog.read(cx).picker_for_test())
+        .expect("ArtPicker opened");
+    assert_eq!(
+        cx.read(|cx| picker.read(cx).source()),
+        (ArtSource::Web, false)
+    );
+    assert_eq!(
+        cx.read(|cx| picker.read(cx).offered_sources()),
+        vec![ArtSource::Web, ArtSource::SteamGridDb]
+    );
+    {
+        let mut vcx = gpui_kit::VisualTestContext::from_window(window, cx);
+        let web = vcx.debug_bounds("art-source-web").expect("Web tab");
+        let sgdb = vcx
+            .debug_bounds("art-source-sgdb")
+            .expect("SteamGridDB tab");
+        assert!(vcx.debug_bounds("art-source-steam").is_none());
+        assert!(vcx.debug_bounds("art-source-all").is_none());
+        assert!(web.left() < sgdb.left());
+    }
+
+    // Manage -> Edit details keeps Steam first and Web last.
+    let (edit_w, edit_picker) = cx
+        .update(|cx| {
+            let id = GameId::new(Runner::Gog, "3");
+            gpui_kit::open_window(opts(), cx, |w, cx| {
+                cx.new(|cx| ArtPicker::for_game(ArtKind::Cover, Some(&id), "", w, cx))
+            })
+        })
+        .expect("edit picker opens");
+    draw(edit_w, cx);
+    assert_eq!(
+        cx.read(|cx| edit_picker.read(cx).source()),
+        (ArtSource::Steam, false)
+    );
+    let mut vcx = gpui_kit::VisualTestContext::from_window(edit_w, cx);
+    let steam = vcx.debug_bounds("art-source-steam").expect("Steam tab");
+    let sgdb = vcx
+        .debug_bounds("art-source-sgdb")
+        .expect("SteamGridDB tab");
+    let web = vcx.debug_bounds("art-source-web").expect("Web tab");
+    assert!(steam.left() < sgdb.left() && sgdb.left() < web.left());
 }
 
 #[gpui_kit::test]
@@ -3116,15 +3388,107 @@ fn collection_dialog_scrolls_all_tags_and_supports_icon_and_manual_games(cx: &mu
         );
     }
 
+    // Open the extended icon picker popover and verify it scrolls all the way
+    // to the final row without clipping and allows picking the last icon.
+    {
+        let mut vcx = gpui_kit::VisualTestContext::from_window(window, cx);
+        let more_btn = vcx
+            .debug_bounds("collection-icon-more")
+            .expect("more icons trigger must render");
+        vcx.simulate_click(more_btn.center(), Default::default());
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+
+        let viewport = vcx
+            .debug_bounds("collection-icon-popover-viewport")
+            .expect("icon popover viewport must render");
+        assert!(
+            viewport.size.height <= px(225.),
+            "icon popover viewport must stay bounded (~13.5rem), got {:?}",
+            viewport.size.height
+        );
+
+        let first_icon = vcx
+            .debug_bounds("collection-more-icon-flame")
+            .expect("first icon must render");
+        assert!(
+            first_icon.top() >= viewport.top() && first_icon.bottom() <= viewport.bottom(),
+            "first icon must be visible at top of viewport: icon={first_icon:?} viewport={viewport:?}"
+        );
+
+        let last_icon_before = vcx
+            .debug_bounds("collection-more-icon-flag")
+            .expect("last icon (flag) must be laid out in icon popover");
+        let last_rel_before = last_icon_before.origin.y - viewport.origin.y;
+        assert!(
+            last_icon_before.bottom() > viewport.bottom(),
+            "64-icon grid must overflow the 13.5rem viewport before scrolling: last={last_icon_before:?} viewport={viewport:?}"
+        );
+
+        vcx.simulate_event(ScrollWheelEvent {
+            position: viewport.center(),
+            delta: ScrollDelta::Pixels(point(px(0.), px(-240.))),
+            ..Default::default()
+        });
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+
+        let viewport_after = vcx
+            .debug_bounds("collection-icon-popover-viewport")
+            .expect("icon popover viewport must remain rendered after scrolling");
+        let last_icon_after = vcx
+            .debug_bounds("collection-more-icon-flag")
+            .expect("last icon (flag) must remain laid out after scrolling");
+        let last_rel_after = last_icon_after.origin.y - viewport_after.origin.y;
+        assert!(
+            last_rel_after < last_rel_before,
+            "icon popover grid must scroll vertically (before={last_rel_before:?}, after={last_rel_after:?})"
+        );
+        assert!(
+            last_icon_after.top() >= viewport_after.top()
+                && last_icon_after.bottom() <= viewport_after.bottom(),
+            "last icon must scroll completely inside viewport without clipping: last={last_icon_after:?} viewport={viewport_after:?}"
+        );
+
+        let row7_icon = vcx
+            .debug_bounds("collection-more-icon-medal")
+            .expect("row 7 icon (medal) must render after scrolling");
+        assert!(
+            row7_icon.top() >= viewport_after.top()
+                && row7_icon.bottom() <= viewport_after.bottom(),
+            "row 7 icon must be fully visible after scrolling: medal={row7_icon:?} viewport={viewport_after:?}"
+        );
+
+        // Pick the last icon once scrolled into view; popover closes and quick row surfaces it.
+        vcx.simulate_click(last_icon_after.center(), Default::default());
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+
+        assert!(
+            vcx.debug_bounds("collection-icon-popover-body").is_none(),
+            "picking an icon from the popover must close it"
+        );
+        assert!(
+            vcx.debug_bounds("collection-icon-flag").is_some(),
+            "picked extended icon (flag) must appear in the quick icon row"
+        );
+    }
+
     cx.update_window(window, |_, window, cx| window.close_dialog(cx))
         .unwrap();
     settle(cx);
 }
 
 #[gpui_kit::test]
-fn greeting_popover_focus_toggle_hide_and_shuffle_dialog(cx: &mut TestAppContext) {
+fn shuffle_dialog_opens_from_toolbar(cx: &mut TestAppContext) {
     let _backend = start(cx);
-    let (window, view) = cx
+    let (window, _view) = cx
         .update(|cx| {
             gpui_kit::open_window(
                 WindowOptions {
@@ -3151,85 +3515,7 @@ fn greeting_popover_focus_toggle_hide_and_shuffle_dialog(cx: &mut TestAppContext
     };
     settle(cx);
 
-    // 1. Click greeting name -> opens popover and immediately focuses input.
-    let name_bounds = {
-        let mut vcx = gpui_kit::VisualTestContext::from_window(window, cx);
-        let b = vcx
-            .debug_bounds("library-greeting-name")
-            .expect("greeting name rendered");
-        vcx.simulate_click(b.center(), Default::default());
-        b
-    };
-    settle(cx);
-    assert!(cx.read(|cx| view.read(cx).is_greeting_open()));
-    let focused = cx
-        .update_window(window, |_, window, cx| {
-            view.read(cx).greeting_input_focused_for_test(window, cx)
-        })
-        .unwrap();
-    assert!(focused, "greeting input must receive focus on open");
-
-    // 2. Clicking the name again while open toggles the popover closed cleanly.
-    {
-        let mut vcx = gpui_kit::VisualTestContext::from_window(window, cx);
-        vcx.simulate_click(name_bounds.center(), Default::default());
-    }
-    settle(cx);
-    assert!(
-        !cx.read(|cx| view.read(cx).is_greeting_open()),
-        "second click on greeting name must close popover"
-    );
-
-    let select_all = if cfg!(target_os = "macos") {
-        "cmd-a"
-    } else {
-        "ctrl-a"
-    };
-
-    // 3. Re-open, type a custom name + Enter -> saves custom name and closes.
-    {
-        let mut vcx = gpui_kit::VisualTestContext::from_window(window, cx);
-        vcx.simulate_click(name_bounds.center(), Default::default());
-    }
-    settle(cx);
-    cx.simulate_keystrokes(window, select_all);
-    cx.simulate_input(window, "Borges");
-    cx.simulate_keystrokes(window, "enter");
-    settle(cx);
-    assert!(!cx.read(|cx| view.read(cx).is_greeting_open()));
-    assert_eq!(
-        cx.read(|cx| view.read(cx).greeting_state_for_test()),
-        (true, Some("Borges".into()))
-    );
-
-    // 4. Re-open, clear input to empty + Enter -> hides greeting and clears custom name.
-    let updated_bounds = {
-        let mut vcx = gpui_kit::VisualTestContext::from_window(window, cx);
-        let b = vcx
-            .debug_bounds("library-greeting-name")
-            .expect("updated greeting name rendered");
-        vcx.simulate_click(b.center(), Default::default());
-        b
-    };
-    let _ = updated_bounds;
-    settle(cx);
-    cx.simulate_keystrokes(window, select_all);
-    cx.simulate_keystrokes(window, "backspace");
-    cx.simulate_keystrokes(window, "enter");
-    settle(cx);
-    assert_eq!(
-        cx.read(|cx| view.read(cx).greeting_state_for_test()),
-        (false, None)
-    );
-    {
-        let mut vcx = gpui_kit::VisualTestContext::from_window(window, cx);
-        assert!(
-            vcx.debug_bounds("library-greeting-name").is_none(),
-            "hidden greeting reverts header to plain Library title"
-        );
-    }
-
-    // 5. Clicking "Surprise me" opens the upgraded Shuffle showcase modal.
+    // Clicking "Surprise me" opens the upgraded Shuffle showcase modal.
     {
         let mut vcx = gpui_kit::VisualTestContext::from_window(window, cx);
         let b = vcx
@@ -3619,4 +3905,755 @@ fn collection_pin_to_sidebar_toggles_and_preserves_look(cx: &mut TestAppContext)
     cx.update_window(window, |_, window, cx| window.close_dialog(cx))
         .unwrap();
     settle(cx);
+}
+
+#[gpui_kit::test]
+fn look_popover_categories_pill_and_open_look_helper(cx: &mut TestAppContext) {
+    let backend = start(cx);
+    let (window, _view) = cx
+        .update(|cx| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                        Default::default(),
+                        size(px(1280.), px(800.)),
+                    ))),
+                    ..Default::default()
+                },
+                cx,
+                |window, cx| cx.new(|cx| LibraryView::new(window, cx)),
+            )
+        })
+        .expect("window opens");
+    let settle = |cx: &mut TestAppContext| {
+        cx.update_window(window, |_, window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+    };
+    settle(cx);
+
+    // Calling open_look navigates to Library and opens the Look popover.
+    cx.update(crate::open_look);
+    settle(cx);
+
+    assert!(!backend.settings.app().ui.cover_categories);
+    {
+        let mut vcx = gpui_kit::VisualTestContext::from_window(window, cx);
+        let pill = vcx
+            .debug_bounds("look-categories")
+            .expect("Categories pill rendered in Grid Look popover");
+        vcx.simulate_click(pill.center(), Default::default());
+    }
+    settle(cx);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !backend.settings.app().ui.cover_categories && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+        settle(cx);
+    }
+    assert!(
+        backend.settings.app().ui.cover_categories,
+        "clicking Categories pill in Look must enable coverCategories"
+    );
+
+    // Clicking again turns it back off.
+    {
+        let mut vcx = gpui_kit::VisualTestContext::from_window(window, cx);
+        let pill = vcx
+            .debug_bounds("look-categories")
+            .expect("Categories pill stays rendered");
+        vcx.simulate_click(pill.center(), Default::default());
+    }
+    settle(cx);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while backend.settings.app().ui.cover_categories && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+        settle(cx);
+    }
+    assert!(!backend.settings.app().ui.cover_categories);
+}
+
+#[gpui_kit::test]
+fn collection_dialog_unified_games_pane_shows_tag_matches_exclude_restore_and_manual_search(
+    cx: &mut TestAppContext,
+) {
+    use crate::dialogs::collection::open_collection_dialog;
+    use gpui_kit::component::WindowExt as _;
+
+    let tagged_game = |app: &str, title: &str, tags: &[&str]| {
+        Arc::new(
+            GameInfo {
+                runner: Some(Runner::Gog),
+                app_name: app.into(),
+                title: title.into(),
+                is_installed: true,
+                installable: true,
+                store_tags: tags.iter().map(|s| (*s).to_owned()).collect(),
+                ..Default::default()
+            }
+            .finalize(),
+        )
+    };
+    let _backend = start_with_games(
+        cx,
+        vec![
+            tagged_game("1", "Left 4 Dead 2", &["Zombies", "Co-op"]),
+            tagged_game("2", "Resident Evil 2", &["Zombies", "Horror"]),
+            tagged_game("3", "Hades", &["Roguelike"]),
+        ],
+    );
+    let (window, _view) = cx
+        .update(|cx| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                        Default::default(),
+                        size(px(1400.), px(900.)),
+                    ))),
+                    ..Default::default()
+                },
+                cx,
+                |window, cx| cx.new(|cx| LibraryView::new(window, cx)),
+            )
+        })
+        .expect("window opens");
+    let settle = |cx: &mut TestAppContext| {
+        for _ in 0..3 {
+            cx.update_window(window, |_, window, cx| {
+                window.refresh();
+                let _ = window.draw(cx);
+            })
+            .unwrap();
+            cx.run_until_parked();
+        }
+    };
+    settle(cx);
+
+    cx.update_window(window, |_, window, cx| {
+        open_collection_dialog(None, window, cx);
+    })
+    .unwrap();
+    settle(cx);
+
+    // 1. Starts with Games heading and empty state before picking tags or manual games.
+    {
+        let mut vcx = gpui_kit::VisualTestContext::from_window(window, cx);
+        assert!(
+            vcx.debug_bounds("collection-games-heading").is_some(),
+            "Games heading must render"
+        );
+        assert!(
+            vcx.debug_bounds("collection-games-empty").is_some(),
+            "empty hint must render when no tags or games are selected"
+        );
+        assert!(
+            vcx.debug_bounds("collection-games-count").is_none(),
+            "active count badge must stay hidden at 0 games"
+        );
+
+        // Filter tags to "Zombies" and click the chip so both Zombies games match.
+        let tag_input = vcx
+            .debug_bounds("collection-tag-input")
+            .expect("tag filter input must render");
+        vcx.simulate_click(tag_input.center(), Default::default());
+        vcx.simulate_input("Zombies");
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+
+        let zombies_chip = vcx
+            .debug_bounds("collection-tag-zombies")
+            .expect("Zombies tag chip must render after filtering");
+        vcx.simulate_click(zombies_chip.center(), Default::default());
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+    }
+    settle(cx);
+
+    // 2. Without searching in the Games pane, both Zombies games appear immediately as By tag rows.
+    {
+        let mut vcx = gpui_kit::VisualTestContext::from_window(window, cx);
+        assert!(
+            vcx.debug_bounds("collection-games-empty").is_none(),
+            "empty hint must disappear once a tag matches games"
+        );
+        assert!(
+            vcx.debug_bounds("collection-games-count").is_some(),
+            "active count badge must appear for tag-matched games"
+        );
+        assert!(
+            vcx.debug_bounds("collection-game-by-tag-gog:1").is_some(),
+            "Left 4 Dead 2 must appear immediately in Games pane as By tag"
+        );
+        assert!(
+            vcx.debug_bounds("collection-game-by-tag-badge-gog:1")
+                .is_some(),
+            "Left 4 Dead 2 must display By tag badge"
+        );
+        assert!(
+            vcx.debug_bounds("collection-game-by-tag-gog:2").is_some(),
+            "Resident Evil 2 must appear immediately in Games pane as By tag"
+        );
+        assert!(
+            vcx.debug_bounds("collection-game-by-tag-gog:3").is_none(),
+            "unmatched game Hades must not appear in unified Games pane"
+        );
+
+        // 3. Exclude Left 4 Dead 2; it moves to the Excluded section with a Restore button.
+        let excl_btn = vcx
+            .debug_bounds("collection-game-exclude-gog:1")
+            .expect("exclude button must render for By tag game");
+        vcx.simulate_click(excl_btn.center(), Default::default());
+    }
+    settle(cx);
+
+    {
+        let mut vcx = gpui_kit::VisualTestContext::from_window(window, cx);
+        assert!(
+            vcx.debug_bounds("collection-game-by-tag-gog:1").is_none(),
+            "excluded game must leave active By tag rows"
+        );
+        assert!(
+            vcx.debug_bounds("collection-game-by-tag-gog:2").is_some(),
+            "other Zombies game must stay in active By tag rows"
+        );
+        assert!(
+            vcx.debug_bounds("collection-games-excluded-header")
+                .is_some(),
+            "Excluded header must appear when a game is excluded"
+        );
+        assert!(
+            vcx.debug_bounds("collection-game-excluded-gog:1").is_some(),
+            "Left 4 Dead 2 must appear in the Excluded section"
+        );
+
+        // 4. Restore Left 4 Dead 2; it returns to By tag and the Excluded section disappears.
+        let restore_btn = vcx
+            .debug_bounds("collection-game-restore-gog:1")
+            .expect("Restore button must render for excluded game");
+        vcx.simulate_click(restore_btn.center(), Default::default());
+    }
+    settle(cx);
+
+    {
+        let mut vcx = gpui_kit::VisualTestContext::from_window(window, cx);
+        assert!(
+            vcx.debug_bounds("collection-game-by-tag-gog:1").is_some(),
+            "restored game must return to active By tag rows"
+        );
+        assert!(
+            vcx.debug_bounds("collection-games-excluded-header")
+                .is_none(),
+            "Excluded header must disappear when no games remain excluded"
+        );
+
+        // 5. Search for Hades, add it manually, clear search, and verify manual + By tag coexist.
+        let search_box = vcx
+            .debug_bounds("collection-game-search")
+            .expect("top game search bar must render");
+        vcx.simulate_click(search_box.center(), Default::default());
+        vcx.simulate_input("Hades");
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+
+        let add_btn = vcx
+            .debug_bounds("collection-game-add-gog:3")
+            .expect("Add button must render for matching search result Hades");
+        vcx.simulate_click(add_btn.center(), Default::default());
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert!(
+            vcx.debug_bounds("collection-game-manual-gog:3").is_some(),
+            "Hades must switch to Added state after clicking Add"
+        );
+
+        // Clear the search query to return to the unified Games list.
+        let clear_search = if cfg!(target_os = "macos") {
+            "cmd-a backspace"
+        } else {
+            "ctrl-a backspace"
+        };
+        vcx.simulate_click(search_box.center(), Default::default());
+        vcx.simulate_keystrokes(clear_search);
+    }
+    settle(cx);
+
+    {
+        let mut vcx = gpui_kit::VisualTestContext::from_window(window, cx);
+        assert!(
+            vcx.debug_bounds("collection-game-manual-gog:3").is_some(),
+            "manually added Hades must appear in unified Games pane"
+        );
+        assert!(
+            vcx.debug_bounds("collection-game-by-tag-gog:1").is_some(),
+            "By tag Left 4 Dead 2 must stay visible alongside manual games"
+        );
+        assert!(
+            vcx.debug_bounds("collection-game-by-tag-gog:2").is_some(),
+            "By tag Resident Evil 2 must stay visible alongside manual games"
+        );
+
+        // 6. Remove Hades from the unified list; By tag games remain intact.
+        let remove_btn = vcx
+            .debug_bounds("collection-game-remove-gog:3")
+            .expect("Remove button must render for manually added Hades");
+        vcx.simulate_click(remove_btn.center(), Default::default());
+    }
+    settle(cx);
+
+    {
+        let mut vcx = gpui_kit::VisualTestContext::from_window(window, cx);
+        assert!(
+            vcx.debug_bounds("collection-game-manual-gog:3").is_none(),
+            "removed manual game must disappear from unified Games pane"
+        );
+        assert!(
+            vcx.debug_bounds("collection-game-by-tag-gog:1").is_some(),
+            "By tag Left 4 Dead 2 must remain after removing manual game"
+        );
+        assert!(
+            vcx.debug_bounds("collection-game-by-tag-gog:2").is_some(),
+            "By tag Resident Evil 2 must remain after removing manual game"
+        );
+    }
+
+    cx.update_window(window, |_, window, cx| window.close_dialog(cx))
+        .unwrap();
+    settle(cx);
+}
+
+#[gpui_kit::test]
+fn library_controller_navigation_covers_grid_search_toolbar_tabs_list_and_drawer(
+    cx: &mut TestAppContext,
+) {
+    use gpui_kit::component::{h_flex, v_flex};
+    use gpui_kit::{
+        InteractiveElement as _, IntoElement, ParentElement as _, Render, Styled as _, Window, div,
+        rems,
+    };
+    use irori_core::settings::LibraryLayout;
+    use irori_ui::focus_zones::{self, Direction, NextTab, PrevTab, ZoneSlot};
+
+    struct ZonedShell {
+        sb: gpui_kit::FocusHandle,
+        sb_item: gpui_kit::FocusHandle,
+        content: gpui_kit::FocusHandle,
+        library: Entity<LibraryView>,
+    }
+    impl Render for ZonedShell {
+        fn render(&mut self, w: &mut Window, cx: &mut gpui_kit::Context<Self>) -> impl IntoElement {
+            focus_zones::clear_sub_nav(w, cx);
+            focus_zones::register_zone(ZoneSlot::Sidebar, &self.sb, w, cx);
+            focus_zones::register_zone(ZoneSlot::Content, &self.content, w, cx);
+            let sb = v_flex()
+                .id("test-sb")
+                .w(rems(12.))
+                .h_full()
+                .track_focus(&self.sb)
+                .child(div().id("test-sb-lib").track_focus(&self.sb_item));
+            let ct = div()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .track_focus(&self.content)
+                .child(self.library.clone());
+            h_flex().size_full().child(sb).child(ct)
+        }
+    }
+
+    let _backend = start(cx);
+    let opts = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+            Default::default(),
+            size(px(720.), px(800.)),
+        ))),
+        ..Default::default()
+    };
+    let (window, shell) = cx
+        .update(|cx| {
+            gpui_kit::open_window(opts, cx, |w, cx| {
+                let library = cx.new(|cx| LibraryView::new(w, cx));
+                cx.new(|cx| ZonedShell {
+                    sb: cx.focus_handle(),
+                    sb_item: cx.focus_handle().tab_stop(true),
+                    content: cx.focus_handle(),
+                    library,
+                })
+            })
+        })
+        .expect("window opens");
+
+    let draw = |cx: &mut TestAppContext| {
+        cx.update_window(window, |_, w, cx| {
+            w.refresh();
+            let _ = w.draw(cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+    };
+    draw(cx);
+
+    let (view, sb_item) = cx.read(|cx| {
+        let s = shell.read(cx);
+        (s.library.clone(), s.sb_item.clone())
+    });
+    let (grid, search) = cx.read(|cx| {
+        let v = view.read(cx);
+        (v.grid_focus_handle(), v.search_focus_handle(cx))
+    });
+    let pad = |cx: &mut TestAppContext, dir: Direction| {
+        let key = match dir {
+            Direction::Up => "up",
+            Direction::Down => "down",
+            Direction::Left => "left",
+            Direction::Right => "right",
+        };
+        cx.update_window(window, |_, w, cx| {
+            if !w.dispatch_keystroke(gpui_kit::Keystroke::parse(key).unwrap(), cx) {
+                focus_zones::route_direction(dir, w, cx);
+            }
+        })
+        .unwrap();
+        draw(cx);
+    };
+    let focused = |cx: &mut TestAppContext, h: &gpui_kit::FocusHandle| {
+        cx.update_window(window, |_, w, _| h.is_focused(w)).unwrap()
+    };
+    let game_id = |cx: &mut TestAppContext| cx.read(|cx| view.read(cx).focused_game().cloned());
+    let gog1 = Some(GameId::new(Runner::Gog, "1"));
+
+    // 1. Right from Sidebar lands on grid with game 1; row 2 col 0 Left returns to Sidebar.
+    cx.update_window(window, |_, w, cx| sb_item.focus(w, cx))
+        .unwrap();
+    draw(cx);
+    pad(cx, Direction::Right);
+    assert!(focused(cx, &grid) && game_id(cx) == gog1);
+    pad(cx, Direction::Down);
+    assert_ne!(game_id(cx), gog1);
+    pad(cx, Direction::Left);
+    assert!(focused(cx, &sb_item));
+    pad(cx, Direction::Right);
+    assert!(focused(cx, &grid));
+
+    // 2. Bottom row Down stops on grid; top row Up enters Search; Down escapes Search to grid.
+    for _ in 0..5 {
+        pad(cx, Direction::Down);
+    }
+    assert!(focused(cx, &grid));
+    for _ in 0..5 {
+        pad(cx, Direction::Up);
+        if !focused(cx, &grid) {
+            break;
+        }
+    }
+    assert!(focused(cx, &search));
+    pad(cx, Direction::Down);
+    assert!(focused(cx, &grid));
+
+    // 3. Right from empty Search moves across Toolbar; Up enters View Tabs; Left returns to Sidebar.
+    pad(cx, Direction::Up);
+    pad(cx, Direction::Right);
+    assert!(!focused(cx, &search) && !focused(cx, &sb_item));
+    pad(cx, Direction::Up);
+    pad(cx, Direction::Left);
+    assert!(focused(cx, &sb_item));
+
+    // 4. LB/RB (`PrevTab` / `NextTab`) cycle Library view tabs.
+    let install = |cx: &mut TestAppContext| cx.read(|cx| view.read(cx).filter(cx).install);
+    pad(cx, Direction::Right);
+    assert_eq!(install(cx), InstallFilter::Any);
+    cx.update_window(window, |_, w, cx| {
+        assert!(w.is_action_available(&NextTab, cx));
+        w.dispatch_action(Box::new(NextTab), cx);
+    })
+    .unwrap();
+    draw(cx);
+    assert_eq!(install(cx), InstallFilter::Installed);
+    cx.update_window(window, |_, w, cx| w.dispatch_action(Box::new(PrevTab), cx))
+        .unwrap();
+    draw(cx);
+    assert_eq!(install(cx), InstallFilter::Any);
+
+    // 5. List layout: Left on any row jumps straight to Sidebar.
+    cx.update(|cx| view.update(cx, |v, cx| v.show_layout_for_test(LibraryLayout::List, cx)));
+    draw(cx);
+    cx.update_window(window, |_, w, cx| grid.focus(w, cx))
+        .unwrap();
+    draw(cx);
+    pad(cx, Direction::Down);
+    pad(cx, Direction::Left);
+    assert!(focused(cx, &sb_item));
+
+    // 6. Open Drawer: Right past rightmost grid column enters Drawer, Left returns to Grid.
+    cx.update(|cx| view.update(cx, |v, cx| v.show_layout_for_test(LibraryLayout::Grid, cx)));
+    draw(cx);
+    pad(cx, Direction::Right);
+    cx.simulate_keystrokes(window, "i");
+    draw(cx);
+    assert!(
+        cx.update_window(window, |_, w, cx| view.read(cx).view_state(w).1)
+            .unwrap()
+    );
+    for _ in 0..6 {
+        pad(cx, Direction::Right);
+        if !focused(cx, &grid) {
+            break;
+        }
+    }
+    assert!(!focused(cx, &grid) && !focused(cx, &sb_item));
+    pad(cx, Direction::Left);
+    assert!(focused(cx, &grid));
+}
+
+#[gpui_kit::test]
+fn inline_filter_chips_and_narrowed_count_appear_only_when_narrowed(cx: &mut TestAppContext) {
+    let _backend = start(cx);
+    let (window, view) = cx
+        .update(|cx| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                        Default::default(),
+                        size(px(1400.), px(900.)),
+                    ))),
+                    ..Default::default()
+                },
+                cx,
+                |window, cx| cx.new(|cx| LibraryView::new(window, cx)),
+            )
+        })
+        .expect("window opens");
+    let settle = |cx: &mut TestAppContext| {
+        for _ in 0..3 {
+            cx.update_window(window, |_, window, cx| {
+                window.refresh();
+                let _ = window.draw(cx);
+            })
+            .unwrap();
+            cx.run_until_parked();
+        }
+    };
+    settle(cx);
+
+    // Default All view: no redundant right-side count and no filter chips.
+    {
+        let mut vcx = gpui_kit::VisualTestContext::from_window(window, cx);
+        assert!(vcx.debug_bounds("library-narrowed-count").is_none());
+        assert!(vcx.debug_bounds("library-clear-filter-chips").is_none());
+        assert!(vcx.debug_bounds("library-filter-chip-store").is_none());
+    }
+
+    // Switching to Installed tab: tab already shows the count, so no redundant chip or count.
+    cx.update(|cx| {
+        view.update(cx, |v, cx| {
+            v.update_filter(|f| f.install = InstallFilter::Installed, cx);
+        });
+    });
+    settle(cx);
+    {
+        let mut vcx = gpui_kit::VisualTestContext::from_window(window, cx);
+        assert!(vcx.debug_bounds("library-narrowed-count").is_none());
+        assert!(vcx.debug_bounds("library-clear-filter-chips").is_none());
+    }
+
+    // Adding a store filter surfaces inline removable chips and the narrowed count.
+    cx.update(|cx| {
+        view.update(cx, |v, cx| {
+            v.update_filter(
+                |f| f.store = irori_services::StoreFilter::Store(Runner::Gog),
+                cx,
+            );
+        });
+    });
+    settle(cx);
+    let chip_center = {
+        let mut vcx = gpui_kit::VisualTestContext::from_window(window, cx);
+        assert!(vcx.debug_bounds("library-narrowed-count").is_some());
+        assert!(vcx.debug_bounds("library-clear-filter-chips").is_some());
+        vcx.debug_bounds("library-filter-chip-store")
+            .expect("inline store chip rendered")
+            .center()
+    };
+
+    // Clicking the store chip removes only that criterion and restores Installed cleanly.
+    {
+        let mut vcx = gpui_kit::VisualTestContext::from_window(window, cx);
+        vcx.simulate_click(chip_center, Default::default());
+    }
+    settle(cx);
+    let filter = cx.read(|cx| view.read(cx).filter(cx));
+    assert_eq!(filter.store, irori_services::StoreFilter::All);
+    assert_eq!(filter.install, InstallFilter::Installed);
+    {
+        let mut vcx = gpui_kit::VisualTestContext::from_window(window, cx);
+        assert!(vcx.debug_bounds("library-filter-chip-store").is_none());
+        assert!(vcx.debug_bounds("library-narrowed-count").is_none());
+    }
+}
+
+#[gpui_kit::test]
+fn scrolling_up_at_top_in_list_view_keeps_toolbar_above_column_headers(cx: &mut TestAppContext) {
+    use gpui_kit::{ScrollDelta, ScrollWheelEvent, TouchPhase, point};
+    use irori_core::LibraryTopSection;
+    use irori_core::settings::LibraryLayout;
+
+    let _backend = start(cx);
+    cx.update(|cx| {
+        let m = models(cx).clone();
+        m.settings.update(cx, |s, cx| {
+            Arc::make_mut(&mut s.app).library_top_section = LibraryTopSection::RecentlyPlayed;
+            cx.notify();
+        });
+        m.library.update(cx, |l, cx| {
+            let mut u = (*l.user).clone();
+            let key = GameId::new(Runner::Gog, "2").key();
+            if !u.recent.contains(&key) {
+                u.recent.insert(0, key);
+            }
+            l.user = Arc::new(u);
+            cx.notify();
+        });
+    });
+
+    let (window, view) = cx
+        .update(|cx| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                        Default::default(),
+                        size(px(1280.), px(700.)),
+                    ))),
+                    ..Default::default()
+                },
+                cx,
+                |window, cx| cx.new(|cx| LibraryView::new(window, cx)),
+            )
+        })
+        .expect("window opens");
+
+    cx.update(|cx| view.update(cx, |v, cx| v.show_layout_for_test(LibraryLayout::List, cx)));
+
+    let draw = |cx: &mut TestAppContext| {
+        cx.update_window(window, |_, window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+    };
+    draw(cx);
+    draw(cx);
+
+    let bounds_of = |cx: &mut TestAppContext, selector: &'static str| {
+        let mut vcx = gpui_kit::VisualTestContext::from_window(window, cx);
+        vcx.debug_bounds(selector)
+            .unwrap_or_else(|| panic!("expected {selector} to be rendered"))
+    };
+
+    let baseline_toolbar = bounds_of(cx, "library-list-toolbar");
+    let baseline_header = bounds_of(cx, "library-list-header");
+    assert!(
+        baseline_toolbar.bottom() <= baseline_header.top() + px(0.5),
+        "baseline toolbar overlapped list header: toolbar={baseline_toolbar:?} header={baseline_header:?}"
+    );
+
+    let (_, _, items_h, viewport_h) = cx.read(|cx| view.read(cx).scroll_state());
+    assert!(
+        items_h > viewport_h + px(100.),
+        "test fixture must overflow vertically to exercise scrolling: items={items_h:?} viewport={viewport_h:?}"
+    );
+
+    // 1. Scroll up while already at the top of the list without moving the
+    //    mouse cursor (issue #391).
+    let wheel_pos = baseline_header.center();
+    {
+        let mut vcx = gpui_kit::VisualTestContext::from_window(window, cx);
+        vcx.simulate_event(ScrollWheelEvent {
+            position: wheel_pos,
+            delta: ScrollDelta::Pixels(point(px(0.), px(120.))),
+            modifiers: Default::default(),
+            touch_phase: TouchPhase::Moved,
+        });
+    }
+    let after_top_scroll_up = bounds_of(cx, "library-list-toolbar");
+    let header_after_up = bounds_of(cx, "library-list-header");
+    assert!(
+        (after_top_scroll_up.top() - baseline_toolbar.top()).abs() <= px(0.5),
+        "toolbar shifted when scrolling up at top: baseline={baseline_toolbar:?} after={after_top_scroll_up:?}"
+    );
+    assert!(
+        after_top_scroll_up.bottom() <= header_after_up.top() + px(0.5),
+        "toolbar overlapped list column headers after scrolling up: toolbar={after_top_scroll_up:?} header={header_after_up:?}"
+    );
+
+    // 2. Scroll down, then scroll back up past the top without moving the
+    //    mouse cursor.
+    {
+        let mut vcx = gpui_kit::VisualTestContext::from_window(window, cx);
+        vcx.simulate_event(ScrollWheelEvent {
+            position: wheel_pos,
+            delta: ScrollDelta::Pixels(point(px(0.), px(-100.))),
+            modifiers: Default::default(),
+            touch_phase: TouchPhase::Moved,
+        });
+    }
+    let scrolled_toolbar = bounds_of(cx, "library-list-toolbar");
+    assert!(
+        scrolled_toolbar.top() < baseline_toolbar.top() - px(20.),
+        "expected downward scroll to move toolbar up: baseline={baseline_toolbar:?} scrolled={scrolled_toolbar:?}"
+    );
+
+    {
+        let mut vcx = gpui_kit::VisualTestContext::from_window(window, cx);
+        vcx.simulate_event(ScrollWheelEvent {
+            position: wheel_pos,
+            delta: ScrollDelta::Pixels(point(px(0.), px(240.))),
+            modifiers: Default::default(),
+            touch_phase: TouchPhase::Moved,
+        });
+    }
+    let returned_toolbar = bounds_of(cx, "library-list-toolbar");
+    let returned_header = bounds_of(cx, "library-list-header");
+    assert!(
+        (returned_toolbar.top() - baseline_toolbar.top()).abs() <= px(0.5),
+        "toolbar overshot below resting position when scrolling back up: baseline={baseline_toolbar:?} returned={returned_toolbar:?}"
+    );
+    assert!(
+        returned_toolbar.bottom() <= returned_header.top() + px(0.5),
+        "toolbar overlapped column headers after scrolling back up: toolbar={returned_toolbar:?} header={returned_header:?}"
+    );
+
+    // 3. Scroll down far past the bottom of a short list: the toolbar must
+    //    stop at the list's clamped maximum scroll offset instead of jumping
+    //    higher over the top row.
+    let max_scroll = (items_h - viewport_h).max(px(0.));
+    {
+        let mut vcx = gpui_kit::VisualTestContext::from_window(window, cx);
+        vcx.simulate_event(ScrollWheelEvent {
+            position: wheel_pos,
+            delta: ScrollDelta::Pixels(point(px(0.), px(-2000.))),
+            modifiers: Default::default(),
+            touch_phase: TouchPhase::Moved,
+        });
+    }
+    let bottom_toolbar = bounds_of(cx, "library-list-toolbar");
+    let bottom_header = bounds_of(cx, "library-list-header");
+    let expected_shift = max_scroll.min(baseline_toolbar.top());
+    assert!(
+        (baseline_toolbar.top() - bottom_toolbar.top() - expected_shift).abs() <= px(1.5),
+        "toolbar overshot on downward overscroll: baseline={baseline_toolbar:?} bottom={bottom_toolbar:?} max_scroll={max_scroll:?}"
+    );
+    assert!(
+        bottom_toolbar.bottom() <= bottom_header.top() + px(0.5),
+        "toolbar overlapped column headers after downward overscroll: toolbar={bottom_toolbar:?} header={bottom_header:?}"
+    );
 }

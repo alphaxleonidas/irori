@@ -28,12 +28,14 @@ We aim to acknowledge reports within 72 hours and coordinate a fix and release b
 
 ## Credential Storage
 
-Store credentials, refresh tokens, and session cookies are managed by [`crates/secrets`](crates/secrets/src/lib.rs) and [`crates/sign-in`](crates/sign-in/src/lib.rs):
+Store credentials, refresh tokens, session cookies, and third-party API keys (IGDB, GG.deals, SteamGridDB, Nexus Mods, RetroAchievements, Sunshine, WebDAV) are managed by [`crates/secrets`](crates/secrets/src/lib.rs) and [`crates/sign-in`](crates/sign-in/src/lib.rs):
 
-- Per-store login files are encrypted with AES-256-GCM (`aes_gcm::Aes256Gcm`) inside a versioned JSON envelope (`irori_sealed`, `nonce`, `data`).
+- Per-store login files and API key files (including `<config>/steamgriddb.json`, `<config>/igdb.json`, and `<config>/ggdeals.json`) are encrypted with AES-256-GCM (`aes_gcm::Aes256Gcm`) inside a versioned JSON envelope (`irori_sealed`, `nonce`, `data`).
+- Legacy SteamGridDB keys stored in `settings.json` by earlier versions are migrated automatically into `irori-secrets` on first read and cleared from `settings.json`.
 - The encryption key is kept in the OS keyring through `keyring-core` (`zbus-secret-service-keyring-store` on Linux, `apple-native-keyring-store` on macOS, and `windows-native-keyring-store` on Windows) and loaded on demand with a 30-second unlock wait.
 - When no usable keyring is available in the environment, Irori writes files atomically using temporary files created with user-only (`0o600` on Unix) permissions.
 - Interactive web logins run in the separate `irori-sign-in` helper process (`crates/sign-in`). OAuth codes, passwords, cookies, tokens, and authorization headers are kept out of logs and crash dumps.
+- One-click package-manager updates on Linux (`crates/services/src/app_update/terminal.rs`) only ever launch static package-manager commands (`pacman`, `apt`, `dnf`, `zypper`, or `flatpak update`) inside the user's visible system terminal emulator (via `flatpak-spawn --host` when running inside a Flatpak) so authentication prompts and package conflicts remain transparent and interactive.
 
 ## Memory Safety Guarantees
 
@@ -48,6 +50,7 @@ Store protocol parsers, cryptography wrappers, archive handlers, script interpre
 - `crates/launchers` (`crates/launchers/src/lib.rs`)
 - `crates/msixvc` (`crates/msixvc/src/lib.rs`)
 - `crates/msstore` (`crates/msstore/src/lib.rs`)
+- `crates/recomp` (`crates/recomp/src/lib.rs`)
 - `crates/reshade` (`crates/reshade/src/lib.rs`)
 - `crates/retroachievements` (`crates/retroachievements/src/lib.rs`)
 - `crates/scripts` (`crates/scripts/src/lib.rs`)
@@ -56,6 +59,7 @@ Store protocol parsers, cryptography wrappers, archive handlers, script interpre
 - `crates/xbox` (`crates/xbox/src/lib.rs`)
 - `crates/extras/src/shortcuts/pe_icon.rs`
 - `crates/services/src/troubleshoot/pe.rs`
+- `crates/services/src/web_downloads/torrent_meta.rs`
 
 ## Filesystem and Install Script Guardrails
 
@@ -82,10 +86,31 @@ Store protocol parsers, cryptography wrappers, archive handlers, script interpre
 
 Irori collects zero telemetry, embeds no analytics SDKs, and does not upload crash dumps automatically.
 
-Network requests fall into two categories:
+Network requests fall into four categories (enforced in CI by [`.github/scripts/check_security_domains.py`](.github/scripts/check_security_domains.py)):
 
-1. Store backends you sign in to or use: Steam, Epic Games, GOG, Amazon Games, itch.io, Xbox / Microsoft Store, and ZOOM Platform. These domains are contacted only when signing in, refreshing libraries, downloading or updating games, checking cloud saves, or fetching runtime components.
-2. Optional or user-triggered integrations: IGDB, SteamGridDB, VNDB, LaunchBox, ProtonDB, PCGamingWiki, AreWeAntiCheatYet, HowLongToBeat, RetroAchievements, Lutris API, ReShade, RenoDX, and GitHub Releases (for runtime or update checks). Integrations that enrich metadata or check external databases only query those services when enabled or triggered by the user.
+1. Store backends and third-party launchers you sign in to or enable:
+   - Steam (`store.steampowered.com`, `api.steampowered.com`, `login.steampowered.com`, `steamcommunity.com`, `steamstatic.com`, `steamdb.info`)
+   - Epic Games (`epicgames.com`, `heroic.legendary.gl`)
+   - GOG (`gog.com`, `gog-statics.com`)
+   - Amazon Games (`amazon.com`, `gaming.amazon.com`)
+   - itch.io (`itch.io`)
+   - ZOOM Platform (`zoom-platform.com`)
+   - Xbox / Microsoft Store (`xboxlive.com`, `xboxservices.com`, `xbox.com`, `microsoft.com`, `login.live.com`, `passport.net`, `gamepass.com`)
+   - Third-party Windows launcher installers (`battle.net`, `origin-a.akamaihd.net`, `static3.cdn.ubi.com`, `rockstargames.com`)
+2. Optional or user-triggered integrations (stay idle until enabled or explicitly triggered by the user):
+   - Metadata and compatibility: IGDB / Twitch (`igdb.com`, `id.twitch.tv`), SteamGridDB (`steamgriddb.com`), VNDB (`vndb.org`), LaunchBox (`launchbox-app.com`), ProtonDB (`protondb.com`), PCGamingWiki (`pcgamingwiki.com`), HowLongToBeat (`howlongtobeat.com`), OpenCritic (`opencritic.com`), Metacritic (`metacritic.com`), RetroAchievements (`retroachievements.org`), libretro thumbnails and cores (`libretro.com`), and AreWeAntiCheatYet (`raw.githubusercontent.com`)
+   - On-demand Art Picker web image search: DuckDuckGo (`duckduckgo.com`), Bing (`www.bing.com`), and Google (`www.google.com`) (only when clicking "Find online…" in Add game or the "Web" tab in the Art Picker; never automatically or in the background)
+   - Deals and giveaways: CheapShark (`cheapshark.com`), GamerPower (`gamerpower.com`), and opt-in GG.deals (`gg.deals`)
+   - Steam announcement embeds: inline announcement images from Steam CDNs (`steamstatic.com`, `steamcdn-a.akamaihd.net`), publisher HTTPS image hosts, and YouTube video thumbnails (`i.ytimg.com`) loaded lazily into the local art cache only when you open an announcement online; direct Steam announcement videos play inline through the system `ffmpeg` on click, and YouTube videos (`www.youtube.com`) either resolve on click through `yt-dlp` (with an optional 1-click SHA-256 verified download from `github.com` into Irori's tools directory) for inline `ffmpeg` playback or open in your external browser
+   - Gaming news RSS/Atom feeds (contacted only when the user opens Stores -> News -> Gaming news): Rock Paper Shotgun (`rockpapershotgun.com`), Eurogamer (`eurogamer.net`), GamingOnLinux (`gamingonlinux.com`), PCGamesN (`pcgamesn.com`), and Polygon (`polygon.com`), plus any custom RSS or Atom feed URLs added by the user
+   - Recompilations catalog: RecompLauncher (`recomplauncher.com`), cover artwork (`recompstore.com`), and upstream project repository links (`github.com`, `gitlab.com`), fetched lazily only when the user opens the Stores Recomp tab
+   - Mods, graphics mods, and install scripts: Nexus Mods (`nexusmods.com`), Thunderstore (`thunderstore.io`), Lutris (`lutris.net`), ReShade (`reshade.me`), RenoDX / OptiScaler / Wine / Proton / emulator / Ludusavi releases (`github.com`, `githubusercontent.com`, `dawn.wine`, `umu.openwinecomponents.org`), Flathub info links and user-scope Flatpak emulator installs via `flatpak` (`flathub.org`, `dl.flathub.org`), Sunshine docs (`lizardbyte.dev`), and rclone downloads (`rclone.org`)
+   - Voluntary log / crash report uploads: `dpaste.com` (only when you explicitly click upload, after home-path redaction)
+3. Connectivity check in automatic network mode (`iroriNetworkMode = auto`):
+   - Irori queries the operating system first (`ashpd::NetworkMonitor` on Linux and `GetNetworkConnectivityHint` on Windows) without sending external traffic.
+   - Only when the operating system cannot report connectivity (such as macOS or minimal Linux sessions without a desktop portal) does Irori send a lightweight `HEAD` request to `www.gstatic.com/generate_204` to pause/resume downloads when going offline. Working offline (`iroriNetworkMode = offline`) disables all probes and outbound requests.
+4. Opt-in BitTorrent downloads (`iroriWebDownloads.bittorrent`, disabled by default):
+   - When explicitly enabled by the user, Irori launches an external `aria2c` process on demand bound exclusively to loopback (`127.0.0.1`, `rpc-listen-all=false`) and authenticated with a random per-session `rpc-secret` stored in a `0o600` config file under Irori's cache directory (never passed in command-line arguments). Irori communicates with `aria2c` over local WebSocket JSON-RPC, enforces `--seed-time=0` and immediate download removal on `aria2.onBtDownloadComplete` so completed torrents do not seed, and shuts `aria2c` down when idle, offline, or exiting. Because BitTorrent is a peer-to-peer protocol, downloading a torrent or magnet link exposes your IP address to peers and trackers participating in that swarm.
 
 ## Verifying Release Artifacts
 
@@ -98,4 +123,4 @@ Release artifacts published on GitHub include integrity checksums and build prov
    gh attestation verify <downloaded-artifact> --repo irori-app/irori
    ```
 
-Official release workflows also run Apple notarization (`xcrun notarytool`) for macOS builds and SignPath code signing for Windows builds when release signing credentials are configured.
+Official release workflows also run Apple notarization (`xcrun notarytool`) for macOS builds and SignPath code signing for Windows builds when release signing credentials are configured. See the public [Code Signing Policy](https://irori.app/code-signing/) for details on build provenance, approvers, and verification. Free code signing provided by [SignPath.io](https://about.signpath.io), certificate by [SignPath Foundation](https://signpath.org).

@@ -20,13 +20,15 @@ mod game_modes;
 mod hero;
 mod info;
 mod journal;
+mod kpi;
 mod left_off;
+mod media;
 mod menu;
+mod news;
 mod overlay;
 mod pc_check;
 mod reception;
 mod related;
-mod rich_text;
 mod sandbox;
 mod screenshots;
 mod timeline;
@@ -42,12 +44,13 @@ use gpui_kit::component::button::Button;
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::select::SelectEvent;
-use gpui_kit::component::{ActiveTheme as _, StyledExt as _, WindowExt as _, v_flex};
+use gpui_kit::component::{ActiveTheme as _, StyledExt as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    App, AppContext as _, Context, Div, Entity, EventEmitter, FocusHandle, Focusable, Hsla,
-    InteractiveElement as _, IntoElement, ParentElement, Pixels, Render, ScrollHandle,
-    SharedString, StatefulInteractiveElement as _, Styled, Subscription, Window, canvas, div, px,
+    AnyElement, App, AppContext as _, Context, Div, Entity, EventEmitter, FocusHandle, Focusable,
+    Hsla, InteractiveElement as _, IntoElement, MouseButton, ParentElement, Pixels, Render,
+    ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled, Subscription, Window,
+    canvas, div, px,
 };
 use irori_core::{Achievement, ExtraInfo, GameId, GameInfo, LaunchOption};
 use irori_services::LaunchParams;
@@ -62,11 +65,56 @@ use crate::hooks::{self, CompatibilityInfo};
 use crate::load::Load;
 use crate::state::{ActionInputs, PrimaryAction};
 use crate::{
-    BackToGame, CancelLaunch, OpenGameLog, OpenGameSettingsAction, RunPrimaryAction,
-    ToggleFavourite, ToggleTrailer, TroubleshootLaunch, ops,
+    BackToGame, CancelLaunch, NextInfoTab, OpenGameLog, OpenGameSettingsAction, PrevInfoTab,
+    RunPrimaryAction, ToggleFavourite, ToggleTrailer, TroubleshootLaunch, ops,
 };
 
+/// Fallback page width (in rem) before the first layout measures the viewport.
+pub(super) const PAGE_DEFAULT_WIDTH_REM: f32 = 88.;
+/// Page width (in rem) where the ultrawide layout activates (e.g. 2560x1080).
+pub(super) const ULTRAWIDE_REM: f32 = 112.;
+/// Page width (in rem) where the extra-wide layout activates (e.g. 3440x1440).
+pub(super) const SUPERWIDE_REM: f32 = 155.;
+
+/// Horizontal page padding (in rem) scaled smoothly across window widths.
+pub(super) fn page_pad_x_rem(page_rem: f32) -> f32 {
+    if page_rem < 45. {
+        1.0
+    } else if page_rem < ULTRAWIDE_REM {
+        2.0
+    } else if page_rem < SUPERWIDE_REM {
+        2.5
+    } else {
+        3.0
+    }
+}
+
+/// Width of the inspector side column (in rem) when the body uses two columns.
+pub(super) fn side_column_rem(page_rem: f32) -> f32 {
+    if page_rem >= SUPERWIDE_REM {
+        28.5
+    } else if page_rem >= ULTRAWIDE_REM {
+        25.5
+    } else if page_rem >= 66. {
+        22.5
+    } else {
+        20.5
+    }
+}
+
+/// Available width (in rem) for the main column (Cinema Media and info tabs).
+pub(super) fn main_column_rem(page_rem: f32) -> f32 {
+    let inner = (page_rem - 2.0 * page_pad_x_rem(page_rem)).max(0.);
+    if page_rem >= info::TWO_COLUMN_REM {
+        (inner - side_column_rem(page_rem) - 1.5).max(0.)
+    } else {
+        inner
+    }
+}
+
 pub use achievements::AchievementFilter;
+#[cfg(test)]
+pub(crate) use menu::{MenuOptions, build_menu, rating_submenu};
 pub use menu::{game_menu, recent_game_menu};
 use overlay::EosOverlayPanel;
 
@@ -108,6 +156,13 @@ pub(crate) fn caption(text: impl Into<SharedString>, color: Hsla) -> Div {
         .child(SharedString::from(text.to_uppercase()))
 }
 
+/// A bordered translucent panel card matching the page backdrop.
+pub(super) fn panel(bg: Hsla, cx: &App) -> Div {
+    let t = cx.theme();
+    let d = v_flex().w_full().rounded(t.radius_lg).bg(bg);
+    d.border_1().border_color(t.border)
+}
+
 /// The heading of a section of the page ("Screenshots", "Details"), in
 /// `color`: the backdrop's or a panel's text ink.
 pub(crate) fn section_title(text: impl Into<SharedString>, color: Hsla) -> Div {
@@ -125,6 +180,7 @@ pub enum InfoTab {
     Achievements,
     Compatibility,
     Requirements,
+    News,
     Changelog,
     Extras,
     Mods,
@@ -142,6 +198,11 @@ pub struct GamePage {
     achievements: Load<Arc<Vec<Achievement>>>,
     /// Offline installers and goodies, fetched when the Extras tab opens.
     extras: Load<Arc<Vec<irori_core::ExtraFile>>>,
+    /// Official Steam announcements, fetched lazily when the News tab opens.
+    news: Load<Option<irori_services::GameNewsResult>>,
+    news_filter: Option<irori_services::NewsKind>,
+    news_expanded: HashSet<String>,
+    news_video: Entity<irori_ui::rich_text::NewsVideoHost>,
     achievement_filter: AchievementFilter,
     achievement_sort: achievements::AchievementSort,
     /// The achievements list's search.
@@ -195,12 +256,21 @@ pub struct GamePage {
     /// Width of the page, measured each frame; layouts that adapt to the
     /// window (header, screenshot grid) read it.
     page_width: Rc<Cell<Pixels>>,
+    /// Bottom edge of the "More actions" trigger button in window coordinates,
+    /// updated during trigger prepaint so the dropdown sizes to the room below.
+    more_anchor_bottom: Rc<Cell<Option<Pixels>>>,
     /// Whether the sticky bar showed at the last check.
     sticky: bool,
     /// The whole changelog is shown, not just its latest entries.
     changelog_expanded: bool,
     /// The trailer player, made once the store page names trailers.
     trailer: Option<Entity<irori_ui::trailer::TrailerPlayer>>,
+    /// Index currently selected in `trailer`.
+    trailer_index: usize,
+    /// Item currently shown in the unified Cinema Media stage.
+    media_selection: media::MediaSelection,
+    /// Every trailer in the media rail is shown, not just the default cap.
+    trailers_expanded: bool,
     /// Every Steam tag chip is shown, not just the strongest.
     tags_expanded: bool,
     /// Index of the screenshot open in the viewer.
@@ -266,7 +336,7 @@ impl GamePage {
             cx.new(|cx| InputState::new(window, cx).placeholder(t("game.achievements.search")));
         let journal_query =
             cx.new(|cx| InputState::new(window, cx).placeholder(t("game.journal.search")));
-        let subscriptions = vec![
+        let mut subscriptions = vec![
             cx.subscribe(&achievement_query, |_, _, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) {
                     cx.notify();
@@ -307,6 +377,9 @@ impl GamePage {
                 },
             ),
         ];
+        if let Some(hints) = irori_ui::controller_hint::model(cx) {
+            subscriptions.push(cx.observe(&hints, |_, _, cx| cx.notify()));
+        }
         let focus = cx.focus_handle();
         if panel.is_none() {
             window.focus(&focus, cx);
@@ -317,6 +390,8 @@ impl GamePage {
             .map_or(irori_services::SteamLink::Unknown, |g| {
                 backend(cx).steam_link(g)
             });
+        let news_video = cx.new(irori_ui::rich_text::NewsVideoHost::new);
+        subscriptions.push(cx.observe(&news_video, |_, _, cx| cx.notify()));
         let mut this = Self {
             id,
             panel,
@@ -325,6 +400,10 @@ impl GamePage {
             extra: Load::Idle,
             achievements: Load::Idle,
             extras: Load::Idle,
+            news: Load::Idle,
+            news_filter: None,
+            news_expanded: HashSet::new(),
+            news_video,
             achievement_filter: AchievementFilter::All,
             achievement_sort: achievements::AchievementSort::default(),
             achievement_query,
@@ -355,11 +434,15 @@ impl GamePage {
             scroll: ScrollHandle::new(),
             header_height: Rc::new(Cell::new(px(0.))),
             page_width: Rc::new(Cell::new(px(0.))),
+            more_anchor_bottom: Rc::new(Cell::new(None)),
             sticky: false,
             changelog_expanded: false,
             tags_expanded: false,
             viewer: None,
             trailer: None,
+            trailer_index: 0,
+            media_selection: media::MediaSelection::Trailer(0),
+            trailers_expanded: false,
             viewer_focus: cx.focus_handle(),
             viewer_strip: ScrollHandle::new(),
             timeline: timeline::TimelineView::default(),
@@ -373,6 +456,12 @@ impl GamePage {
         this.was_playing = models(cx).statuses.read(cx).is_playing(&this.id);
         this.load_all(window, cx);
         this
+    }
+
+    /// Bottom edge of the "More actions" button last measured during prepaint.
+    #[cfg(test)]
+    pub(crate) fn more_anchor_bottom(&self) -> Option<Pixels> {
+        self.more_anchor_bottom.get()
     }
 
     /// Width of the page in rem, or `None` before the first layout.
@@ -597,6 +686,20 @@ impl GamePage {
         cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |this, cx| {
+                let result = match result {
+                    Ok(mut info) => {
+                        crate::recomp_setup::merge_compat(&this.id, &mut info, cx);
+                        Ok(info)
+                    }
+                    Err(err) => {
+                        let mut fallback = CompatibilityInfo::default();
+                        if crate::recomp_setup::merge_compat(&this.id, &mut fallback, cx) {
+                            Ok(fallback)
+                        } else {
+                            Err(err)
+                        }
+                    }
+                };
                 this.compat = Load::from_result(result);
                 cx.notify();
             });
@@ -637,6 +740,12 @@ impl GamePage {
                 self.load_extra(window, cx);
                 self.reload_compat(window, cx);
                 self.load_reception(window, cx);
+                self.news = Load::Idle;
+                self.news_expanded.clear();
+                self.news_video.update(cx, |host, cx| host.stop(cx));
+                if self.tab == InfoTab::News {
+                    self.load_news(false, window, cx);
+                }
             }
         }
         let installed = self.game.as_ref().is_some_and(|g| g.is_installed);
@@ -833,6 +942,67 @@ impl GamePage {
             cx.propagate();
         }
     }
+
+    #[cfg(test)]
+    pub(crate) fn active_tab(&self) -> InfoTab {
+        self.tab
+    }
+
+    pub(super) fn select_tab(&mut self, tab: InfoTab, window: &mut Window, cx: &mut Context<Self>) {
+        if self.tab == tab {
+            return;
+        }
+        self.tab = tab;
+        if tab == InfoTab::Extras {
+            self.load_extras(window, cx);
+        } else if tab == InfoTab::News {
+            self.load_news(false, window, cx);
+        }
+        cx.notify();
+    }
+
+    fn step_tab(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) {
+        let tabs = self.tabs(cx);
+        if tabs.len() < 2 {
+            cx.propagate();
+            return;
+        }
+        let cur = tabs.iter().position(|(t, _)| *t == self.tab).unwrap_or(0) as isize;
+        let next = (cur + delta).rem_euclid(tabs.len() as isize) as usize;
+        if let Some((tab, _)) = tabs.get(next) {
+            self.select_tab(*tab, window, cx);
+        }
+    }
+
+    fn render_controller_hint_bar(&self, cx: &Context<Self>) -> Option<AnyElement> {
+        let st = irori_ui::controller_hint::current(cx);
+        if !st.active || self.panel.is_some() {
+            return None;
+        }
+        let ([ok, back, x, y, lb, rb], th) = (st.family.glyphs(), cx.theme());
+        let fav = models(cx).library.read(cx).is_favourite(&self.id);
+        let (a, b) = ("game.hero.favourite", "game.hero.add_favourite");
+        let tabs: SharedString = format!("{lb} / {rb}").into();
+        let items: [(SharedString, SharedString, Hsla); 5] = [
+            (ok.into(), t("game.controller.activate"), th.success),
+            (back.into(), t("game.page.back"), th.danger),
+            (x.into(), t("game.hero.settings"), th.info),
+            (y.into(), t(if fav { a } else { b }), th.warning),
+            (tabs, t("game.controller.switch_tabs"), th.muted_foreground),
+        ];
+        let mut bar = h_flex().id("game-controller-hints").absolute().bottom_0();
+        bar = bar.debug_selector(|| "game-controller-hints".into());
+        bar = bar.left_0().right_0().px_8().py_2().gap_4().flex_wrap();
+        bar = bar.bg(th.sidebar).border_t_1().border_color(th.border);
+        for (key, lbl, acc) in items {
+            let mut k = div().px_1p5().py_0p5().rounded(th.radius).bg(th.secondary);
+            k = k.border_1().border_color(acc).text_xs().font_bold();
+            let l = div().text_xs().font_medium().text_color(th.foreground);
+            let row = h_flex().items_center().gap_1p5();
+            bar = bar.child(row.child(k.text_color(acc).child(key)).child(l.child(lbl)));
+        }
+        Some(bar.into_any_element())
+    }
 }
 
 impl Render for GamePage {
@@ -849,6 +1019,21 @@ impl Render for GamePage {
             .on_action(cx.listener(Self::on_back_to_game))
             .on_action(cx.listener(Self::on_cancel_launch))
             .on_action(cx.listener(Self::on_toggle_trailer))
+            .on_action(cx.listener(|this, _: &NextInfoTab, w, cx| this.step_tab(1, w, cx)))
+            .on_action(cx.listener(|this, _: &PrevInfoTab, w, cx| this.step_tab(-1, w, cx)))
+            .on_action(
+                cx.listener(|this, _: &irori_ui::focus_zones::NextTab, w, cx| {
+                    this.step_tab(1, w, cx)
+                }),
+            )
+            .on_action(
+                cx.listener(|this, _: &irori_ui::focus_zones::PrevTab, w, cx| {
+                    this.step_tab(-1, w, cx)
+                }),
+            )
+            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                irori_ui::controller_hint::clear(cx)
+            })
             .size_full()
             .when(self.panel.is_none(), |d| d.bg(cx.theme().background))
             .text_color(cx.theme().foreground);
@@ -863,18 +1048,25 @@ impl Render for GamePage {
                     ),
             );
         };
-        let art = game.hero_art().map(str::to_owned);
+        let art = game
+            .hero_art()
+            .or_else(|| game.wide_cover_art())
+            .map(str::to_owned);
         if self.panel == Some(GamePanel::Drawer) {
             self.ink = BackdropInk::of(None, cx);
             return base.child(self.render_drawer(&game, window, cx));
         }
-        self.ink = BackdropInk::of(art.as_deref(), cx);
-        let backdrop =
-            (self.panel.is_none()).then(|| ArtBackdrop::new(art).image_cache(&self.image_cache));
-        let header = self.render_header(&game, cx);
+        let reduce_t = irori_ui::theme::reduce_transparency(cx);
+        self.ink = BackdropInk::of((!reduce_t).then_some(art.as_deref()).flatten(), cx);
+        let backdrop = (self.panel.is_none() && !reduce_t)
+            .then(|| ArtBackdrop::new(art).image_cache(&self.image_cache));
+        let header = self.render_header(&game, window, cx);
         let body = self.render_body(&game, window, cx);
         self.sticky = self.sticky_wanted();
-        let sticky = self.sticky.then(|| self.render_sticky_bar(&game, cx));
+        let sticky = self
+            .sticky
+            .then(|| self.render_sticky_bar(&game, window, cx));
+        let hints = self.render_controller_hint_bar(cx);
         let viewer = self.render_viewer(window, cx);
         let page_width = self.page_width.clone();
         base.relative()
@@ -922,6 +1114,7 @@ impl Render for GamePage {
             )
             .vertical_scrollbar(&self.scroll)
             .children(sticky)
+            .children(hints)
             .children(viewer)
     }
 }

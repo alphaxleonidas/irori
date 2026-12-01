@@ -1,0 +1,419 @@
+//! Stores -> News tab: unified My games patch notes and announcements feed.
+//! Loads lazily on first visit, reads disk cache off the UI thread first, and
+//! fetches stale apps in paced batches without background polling.
+
+mod gaming_news;
+mod my_games;
+mod reader;
+mod releases;
+mod sources_dialog;
+#[cfg(test)]
+mod tests;
+
+use std::cell::Cell;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::input::{InputEvent, InputState};
+use gpui_kit::component::notification::Notification;
+use gpui_kit::component::{Sizable as _, WindowExt as _, h_flex, v_flex};
+use gpui_kit::{
+    App, AppContext as _, Context, Entity, FocusHandle, IntoElement, ParentElement as _, Pixels,
+    Render, ScrollHandle, Styled as _, Subscription, Window, div, px,
+};
+use irori_services::{NewsFeedSnapshot, NewsScope};
+use irori_ui::art::{LruImageCache, art_store};
+use irori_ui::i18n::t;
+use irori_ui::rich_text::NewsVideoHost;
+use irori_ui::{backend, models};
+
+use self::gaming_news::GamingNewsState;
+use self::my_games::MyGamesState;
+use self::releases::ReleasesState;
+
+/// Sub-sections inside `Stores -> News`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum NewsSubTab {
+    #[default]
+    MyGames,
+    GamingNews,
+    Releases,
+}
+
+/// Base image cache capacity for Steam CDN banners and covers inside News.
+pub(crate) const NEWS_IMAGE_CACHE_CAPACITY: usize = 64;
+/// Upper bound for dynamic image cache growth when many News cards are mounted.
+pub(crate) const MAX_NEWS_IMAGE_CACHE: usize = 256;
+
+/// Compute bounded LRU image cache capacity so mounted cards never evict each
+/// other within the same paint pass.
+pub(crate) fn image_cache_capacity_for(visible_cards: usize) -> usize {
+    visible_cards
+        .saturating_add(16)
+        .clamp(NEWS_IMAGE_CACHE_CAPACITY, MAX_NEWS_IMAGE_CACHE)
+}
+
+/// Current Unix timestamp in seconds.
+pub(crate) fn now_unix() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Show or hide the Stores page's News tab (`iroriNews`).
+pub fn set_news_shown(shown: bool, window: &mut Window, cx: &mut App) {
+    crate::common::backend_op(cx, move |b| b.settings.update_app(|s| s.news = shown));
+    let message = if shown {
+        t("manage.news.shown_notice")
+    } else {
+        t("manage.news.hidden_notice")
+    };
+    window.push_notification(Notification::info(message), cx);
+}
+
+/// Unified News hub mounted inside `StoresView` when `iroriNews` is enabled.
+pub struct NewsSection {
+    pub(crate) subtab: NewsSubTab,
+    pub(crate) my_games: MyGamesState,
+    pub(crate) gaming: GamingNewsState,
+    pub(crate) releases: ReleasesState,
+    pub(crate) search: Entity<InputState>,
+    pub(crate) gaming_search: Entity<InputState>,
+    pub(crate) releases_search: Entity<InputState>,
+    pub(crate) body_width: Rc<Cell<Pixels>>,
+    pub(crate) grid_width: Rc<Cell<Pixels>>,
+    pub(crate) releases_width: Rc<Cell<Pixels>>,
+    pub(crate) gaming_scroll: ScrollHandle,
+    pub(crate) gaming_card_handles: Vec<FocusHandle>,
+    pub(crate) images: Entity<LruImageCache>,
+    pub(crate) news_video: Entity<NewsVideoHost>,
+    image_cache_capacity: usize,
+    load_gen: u64,
+    visit_marked: bool,
+    language: irori_ui::i18n::LanguageStamp,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl NewsSection {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        crate::i18n::register();
+        let search =
+            cx.new(|cx| InputState::new(window, cx).placeholder(t("manage.news.filter_games")));
+        let gaming_search =
+            cx.new(|cx| InputState::new(window, cx).placeholder(t("manage.news.gaming.search")));
+        let releases_search =
+            cx.new(|cx| InputState::new(window, cx).placeholder(t("manage.news.releases.search")));
+        let news_video = cx.new(NewsVideoHost::new);
+        let m = models(cx).clone();
+        let subscriptions = vec![
+            cx.observe(&news_video, |_, _, cx| cx.notify()),
+            cx.observe_in(&m.library, window, |this, _, window, cx| {
+                this.reload_cached_my_games(window, cx);
+            }),
+            cx.observe_in(&m.news, window, |this, _, window, cx| {
+                this.reload_cached_my_games(window, cx);
+            }),
+            cx.observe(&m.statuses, |_, _, cx| cx.notify()),
+            cx.observe(&m.accounts, |_, _, cx| cx.notify()),
+            cx.observe(&art_store(cx), |_, _, cx| cx.notify()),
+            cx.observe(&m.settings, |this, settings, cx| {
+                let hide_promos = settings.read(cx).app.news_hide_promos;
+                if this.my_games.hide_promos != hide_promos {
+                    this.my_games.hide_promos = hide_promos;
+                    this.my_games.sync_selection();
+                }
+                cx.notify();
+            }),
+            cx.subscribe(&search, |this, input, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.my_games.query = input.read(cx).value().to_string();
+                    this.my_games.sync_selection();
+                    cx.notify();
+                }
+            }),
+            cx.subscribe(&gaming_search, |this, input, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.gaming.query = input.read(cx).value().to_string();
+                    this.gaming.reset_pagination(&this.gaming_scroll);
+                    cx.notify();
+                }
+            }),
+            cx.subscribe(&releases_search, |this, input, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.releases.query = input.read(cx).value().to_string();
+                    cx.notify();
+                }
+            }),
+        ];
+
+        let my_games = MyGamesState {
+            hide_promos: m.settings.read(cx).app.news_hide_promos,
+            ..MyGamesState::default()
+        };
+        let mut section = Self {
+            subtab: NewsSubTab::MyGames,
+            my_games,
+            gaming: GamingNewsState::default(),
+            releases: ReleasesState::default(),
+            search,
+            gaming_search,
+            releases_search,
+            body_width: Rc::new(Cell::new(px(0.))),
+            grid_width: Rc::new(Cell::new(px(0.))),
+            releases_width: Rc::new(Cell::new(px(0.))),
+            gaming_scroll: ScrollHandle::new(),
+            gaming_card_handles: Vec::new(),
+            images: LruImageCache::new(NEWS_IMAGE_CACHE_CAPACITY, cx),
+            news_video,
+            image_cache_capacity: NEWS_IMAGE_CACHE_CAPACITY,
+            load_gen: 0,
+            visit_marked: false,
+            language: irori_ui::i18n::LanguageStamp::new(),
+            _subscriptions: subscriptions,
+        };
+        section.load_my_games(false, window, cx);
+        section
+    }
+
+    /// Switch the library scope dropdown and reload cached + fresh posts.
+    pub(crate) fn set_scope(
+        &mut self,
+        scope: NewsScope,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.my_games.scope == scope {
+            return;
+        }
+        self.news_video.update(cx, |host, cx| host.stop(cx));
+        self.my_games.scope = scope;
+        self.my_games.selected_gid = None;
+        self.my_games.expanded_groups.clear();
+        self.load_my_games(false, window, cx);
+    }
+
+    /// Reload only the disk-cached feed snapshot off the UI thread (no network).
+    pub(crate) fn reload_cached_my_games(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let scope = self.my_games.scope.clone();
+        let categories = Arc::clone(&models(cx).library.read(cx).categories);
+        let b = backend(cx);
+        let worker = b.clone();
+        let task = irori_ui::run(cx, async move {
+            b.spawn_blocking(move || worker.cached_news_feed(&scope, &categories))
+                .await
+                .map_err(anyhow::Error::from)
+        });
+        let expected_scope = self.my_games.scope.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(snap) = task.await {
+                let _ = this.update(cx, |this, cx| {
+                    if this.my_games.scope == expected_scope {
+                        this.apply_my_games_snapshot(snap, false);
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Load cached posts immediately off the UI thread, then refresh stale apps.
+    pub(crate) fn load_my_games(
+        &mut self,
+        force: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.load_gen = self.load_gen.wrapping_add(1);
+        let generation = self.load_gen;
+        let scope = self.my_games.scope.clone();
+        let categories = Arc::clone(&models(cx).library.read(cx).categories);
+        let should_mark_visit = !self.visit_marked;
+        self.visit_marked = true;
+        self.my_games.refreshing = true;
+        self.my_games.error = None;
+        if !self.my_games.loaded {
+            self.my_games.initial_loading = true;
+        }
+        cx.notify();
+
+        let b_cache = backend(cx);
+        let cache_scope = scope.clone();
+        let cache_cats = Arc::clone(&categories);
+        let cache_task = irori_ui::run(cx, async move {
+            let worker = b_cache.clone();
+            b_cache
+                .spawn_blocking(move || {
+                    let prev_visit = if should_mark_visit {
+                        Some(worker.mark_news_visited())
+                    } else {
+                        None
+                    };
+                    let snap = worker.cached_news_feed(&cache_scope, &cache_cats);
+                    (snap, prev_visit)
+                })
+                .await
+                .map_err(anyhow::Error::from)
+        });
+
+        let b_refresh = backend(cx);
+        let refresh_task = irori_ui::run(cx, async move {
+            b_refresh
+                .refresh_news_feed(&scope, &categories, force)
+                .await
+        });
+
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok((cached, prev_visit)) = cache_task.await {
+                let _ = this.update(cx, |this, cx| {
+                    if this.load_gen != generation {
+                        return;
+                    }
+                    if let Some(prev) = prev_visit {
+                        this.my_games.session_last_visited_at = prev;
+                    }
+                    this.apply_my_games_snapshot(cached, true);
+                    cx.notify();
+                });
+            }
+
+            let refreshed = refresh_task.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.load_gen != generation {
+                    return;
+                }
+                this.my_games.refreshing = false;
+                this.my_games.initial_loading = false;
+                match refreshed {
+                    Ok(snap) => {
+                        this.my_games.error = None;
+                        this.apply_my_games_snapshot(snap, true);
+                    }
+                    Err(e) => {
+                        this.my_games.error = Some(format!("{e:#}").into());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn apply_my_games_snapshot(&mut self, snap: NewsFeedSnapshot, keep_session_visit: bool) {
+        if !keep_session_visit && !self.my_games.loaded {
+            self.my_games.session_last_visited_at = snap.last_visited_at;
+        }
+        self.my_games.loaded = true;
+        self.my_games.snapshot = snap;
+        self.my_games.sync_selection();
+    }
+
+    /// Mark every currently visible post read by advancing the session watermark.
+    pub(crate) fn mark_all_read(&mut self, cx: &mut Context<Self>) {
+        self.my_games.session_last_visited_at = now_unix();
+        crate::common::backend_op(cx, |b| {
+            let _ = b.mark_news_visited();
+        });
+        cx.notify();
+    }
+
+    /// Resize the News image cache when the mounted card count exceeds the
+    /// current capacity so thumbnails do not thrash within one frame.
+    pub(crate) fn sync_image_cache_capacity(
+        &mut self,
+        visible_cards: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let capacity = image_cache_capacity_for(visible_cards);
+        if capacity != self.image_cache_capacity {
+            self.image_cache_capacity = capacity;
+            self.images
+                .update(cx, |images, cx| images.set_capacity(capacity, cx));
+        }
+    }
+}
+
+impl Render for NewsSection {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.language.changed() {
+            self.search.update(cx, |s, cx| {
+                s.set_placeholder(t("manage.news.filter_games"), window, cx);
+            });
+            self.gaming_search.update(cx, |s, cx| {
+                s.set_placeholder(t("manage.news.gaming.search"), window, cx);
+            });
+            self.releases_search.update(cx, |s, cx| {
+                s.set_placeholder(t("manage.news.releases.search"), window, cx);
+            });
+        }
+        let subtab = self.subtab;
+        let seg_btn = |id: &'static str, label: gpui_kit::SharedString, target: NewsSubTab| {
+            let active = subtab == target;
+            let btn = Button::new(id).small().label(label);
+            let btn = if active { btn.primary() } else { btn.outline() };
+            btn.on_click(cx.listener(move |this, _, window, cx| {
+                if this.subtab != target {
+                    this.news_video.update(cx, |host, cx| host.stop(cx));
+                    this.subtab = target;
+                    if target == NewsSubTab::GamingNews
+                        && !this.gaming.loaded
+                        && !this.gaming.refreshing
+                    {
+                        this.load_gaming_news(false, window, cx);
+                    } else if target == NewsSubTab::Releases
+                        && !this.releases.loaded
+                        && !this.releases.refreshing
+                    {
+                        this.load_releases(false, window, cx);
+                    }
+                    cx.notify();
+                } else if target == NewsSubTab::GamingNews && this.gaming.selected_article.is_some()
+                {
+                    this.news_video.update(cx, |host, cx| host.stop(cx));
+                    this.gaming.selected_article = None;
+                    this.gaming.reader_content = None;
+                    this.gaming.reader_loading = false;
+                    cx.notify();
+                }
+            }))
+        };
+
+        let switcher = h_flex()
+            .flex_shrink_0()
+            .flex_wrap()
+            .items_center()
+            .gap_1p5()
+            .child(seg_btn(
+                "news-subtab-my-games",
+                t("manage.news.subtab.my_games"),
+                NewsSubTab::MyGames,
+            ))
+            .child(seg_btn(
+                "news-subtab-gaming",
+                t("manage.news.subtab.gaming"),
+                NewsSubTab::GamingNews,
+            ))
+            .child(seg_btn(
+                "news-subtab-releases",
+                t("manage.news.subtab.releases"),
+                NewsSubTab::Releases,
+            ));
+
+        let active_body = match self.subtab {
+            NewsSubTab::MyGames => self.render_my_games(window, cx),
+            NewsSubTab::GamingNews => self.render_gaming_news(window, cx),
+            NewsSubTab::Releases => self.render_releases(window, cx),
+        };
+
+        v_flex()
+            .size_full()
+            .min_h_0()
+            .gap_4()
+            .image_cache(self.images.clone())
+            .child(switcher)
+            .child(div().flex_1().min_h_0().w_full().child(active_body))
+    }
+}

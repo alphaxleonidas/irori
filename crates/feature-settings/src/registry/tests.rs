@@ -27,6 +27,16 @@ fn every_value_field_exists_in_the_schema() {
             continue;
         }
         assert!(!f.path.starts_with("panel.") && !f.path.starts_with("action."));
+        // Secret fields backed by `irori-secrets` are intentionally omitted
+        // from serialized `settings.json`.
+        if f.path == "steamGridDbApiKey" {
+            assert!(
+                get_path(&app, f.path).is_none(),
+                "{} must stay out of serialized settings.json",
+                f.path
+            );
+            continue;
+        }
         let root = if f.scope == Scope::App { &app } else { &game };
         assert!(
             get_path(root, f.path).is_some(),
@@ -100,7 +110,8 @@ fn search_matches_labels_keywords_and_tags() {
 fn search_finds_actions() {
     crate::i18n::register();
     assert!(search("heroic").any(|f| f.path == "action.import-heroic"));
-    assert!(search("cache").any(|f| f.path == "action.clear-caches"));
+    assert!(search("cache").any(|f| f.path == "iroriArtCacheLimit"));
+    assert!(search("clear cache").any(|f| f.path == "iroriArtCacheLimit"));
 }
 
 #[test]
@@ -138,6 +149,10 @@ fn mac_options_show_on_macos_only() {
 #[test]
 fn gpu_options_live_in_the_graphics_section() {
     for path in [
+        "enableWineWayland",
+        "enableHDR",
+        "enableFSR",
+        "maxSharpness",
         "iroriGpu",
         "nvidiaPrime",
         "iroriSmoothMotion",
@@ -156,6 +171,12 @@ fn gpu_options_live_in_the_graphics_section() {
         assert_eq!(f.section, FieldSection::Gpu, "{path}");
         assert_eq!(f.scope, Scope::Shared, "{path}");
     }
+    assert!(
+        find("nvidiaPrime")
+            .unwrap()
+            .needs
+            .contains(&Need::SeveralGpus)
+    );
     assert_eq!(find("panel.artwork").unwrap().scope, Scope::GameOnly);
     assert_eq!(
         find("panel.artwork").unwrap().section,
@@ -211,10 +232,19 @@ fn needs_say_what_is_missing() {
     assert_eq!(Need::Linux.blocker(&cx(Linux, Some(one))), None);
     assert_eq!(
         Need::Linux.blocker(&cx(Mac, None)),
-        Some("settings.needs.linux_mac")
+        Some("settings.needs.linux")
     );
     assert_eq!(
         Need::Linux.blocker(&cx(Windows, None)),
+        Some("settings.needs.linux")
+    );
+    assert_eq!(Need::LinuxGpu.blocker(&cx(Linux, Some(one))), None);
+    assert_eq!(
+        Need::LinuxGpu.blocker(&cx(Mac, None)),
+        Some("settings.needs.linux_mac")
+    );
+    assert_eq!(
+        Need::LinuxGpu.blocker(&cx(Windows, None)),
         Some("settings.needs.linux_windows")
     );
     assert_eq!(
@@ -355,9 +385,76 @@ fn language_choice_lists_every_interface_language_by_native_name() {
 fn search_matches_english_text() {
     crate::i18n::register();
     let paths = |q: &str| search(q).map(|f| f.path).collect::<Vec<_>>();
-    assert!(paths("default install folder").contains(&"defaultInstallPath"));
+    assert!(paths("default install folder").contains(&"panel.libraryFolders"));
     assert!(paths("language").contains(&"uiLanguage"));
     assert!(paths("restart required").contains(&"noTrayIcon"));
+}
+
+#[test]
+fn general_redesign_relocations_and_inverted_toggles() {
+    for path in ["noTrayIcon", "disablePlaytimeSync", "disableGOGPresence"] {
+        let f = find(path).unwrap_or_else(|| panic!("{path}"));
+        assert!(f.inverted, "{path} should be inverted");
+        assert_eq!(f.section, FieldSection::General);
+    }
+    for path in [
+        "startInConsoleMode",
+        "iroriUi.bigPictureInGameMode",
+        "iroriUi.bigPictureOnController",
+        "iroriUi.bigPictureFullscreen",
+    ] {
+        assert_eq!(
+            find(path).unwrap().section,
+            FieldSection::Controller,
+            "{path}"
+        );
+    }
+    assert_eq!(
+        find("iroriUi.programIconArt").unwrap().section,
+        FieldSection::Advanced
+    );
+    assert_eq!(
+        crate::layout::subtab_of(find("iroriUi.programIconArt").unwrap()),
+        Some("artwork")
+    );
+    for path in [
+        "defaultWinePrefixDir",
+        "iroriCrossoverBottlesPath",
+        "defaultSteamPath",
+        "action.open-windows-files",
+    ] {
+        assert_eq!(
+            find(path).unwrap().section,
+            FieldSection::Advanced,
+            "{path}"
+        );
+    }
+    assert_eq!(
+        find("defaultWinePrefixDir").unwrap().supported_on_host(),
+        !cfg!(windows)
+    );
+    for removed in [
+        "defaultInstallPath",
+        "iroriShowLogOnLaunch",
+        "iroriUi.stores.epic",
+        "iroriUi.stores.gog",
+        "iroriUi.stores.amazon",
+        "zoomPlatform",
+        "iroriItchIo",
+        "iroriXbox",
+        "iroriXboxMarket",
+        "libraryTopSection",
+        "iroriUi.coverFit",
+        "iroriUi.storeBadgesOneStore",
+        "downloadProtonToSteam",
+        "action.manage-caches",
+        "iroriCheckForAppUpdates",
+    ] {
+        assert!(
+            find(removed).is_none(),
+            "{removed} should no longer be in the settings form registry"
+        );
+    }
 }
 
 #[test]
@@ -415,12 +512,15 @@ fn performance_hud_and_legacy_overlay_visibility() {
     let legacy_mango = find("showMangohud").expect("showMangohud");
     assert!(!legacy_mango.supported_on_host());
 
+    let legacy_mango_hidden = find("iroriMangohudHidden").expect("iroriMangohudHidden");
+    assert!(!legacy_mango_hidden.supported_on_host());
+
     let show_fps = find("showFps").expect("showFps");
     assert_eq!(show_fps.supported_on_host(), cfg!(target_os = "linux"));
 
     let optiscaler = find("panel.optiscaler").expect("panel.optiscaler");
     assert_eq!(optiscaler.section, FieldSection::Performance);
-    assert_eq!(optiscaler.scope, Scope::Shared);
+    assert_eq!(optiscaler.scope, Scope::GameOnly);
     assert!(optiscaler.applies_to_steam());
     assert!(optiscaler.supported_on_host());
 }
@@ -431,9 +531,137 @@ fn search_matches_tooltip_copy() {
     let speed = find("maxDownloadSpeed").expect("maxDownloadSpeed");
     assert!(!speed.tooltip_text().is_empty());
     assert!(search("voice calls").any(|f| f.path == "maxDownloadSpeed"));
-    assert!(search("stale metadata").any(|f| f.path == "action.clear-caches"));
+    assert!(search("stale metadata").any(|f| f.path == "iroriArtCacheLimit"));
+    assert!(search("community covers").any(|f| f.path == "steamGridDbApiKey"));
     assert_eq!(
         search("laptop fans").any(|f| f.path == "enableDXVKFpsLimit"),
         !cfg!(windows)
     );
+}
+
+#[test]
+fn appearance_deduplication_and_relocations() {
+    crate::i18n::register();
+
+    // Relocated fields live on their logical sections and sub-tabs.
+    let middle = find("iroriUi.middleClickScroll").expect("middleClickScroll");
+    assert_eq!(middle.section, FieldSection::General);
+    assert_eq!(crate::layout::subtab_of(middle), Some("window"));
+
+    for path in [
+        "iroriUi.groupCopies",
+        "iroriUi.showAgeRatings",
+        "iroriUi.ageRatingBoard",
+        "iroriUi.trailerAutoplay",
+        "iroriUi.libraryOpenDetailsOnSelect",
+        "maxRecentGames",
+        "iroriLaunchersRescan",
+    ] {
+        let f = find(path).unwrap_or_else(|| panic!("missing {path}"));
+        assert_eq!(f.section, FieldSection::General, "{path}");
+        assert_eq!(crate::layout::subtab_of(f), Some("library"), "{path}");
+    }
+
+    let bp_scale = find("iroriUi.bigPictureScale").expect("bigPictureScale");
+    assert_eq!(bp_scale.section, FieldSection::Controller);
+    assert_eq!(crate::layout::subtab_of(bp_scale), Some("big-picture"));
+
+    // Appearance stays flat (no sub-tabs) and points to Library Look.
+    let shortcut = find("panel.library-look-shortcut").expect("library-look-shortcut");
+    assert_eq!(shortcut.section, FieldSection::Appearance);
+    assert_eq!(crate::layout::subtab_of(shortcut), None);
+    for query in [
+        "cover size",
+        "store badges",
+        "cover corners",
+        "library layout",
+        "recently played",
+        "box art",
+        "one store",
+    ] {
+        assert!(
+            search(query).any(|f| f.path == "panel.library-look-shortcut"),
+            "expected search({query:?}) to surface Library Look shortcut"
+        );
+    }
+
+    // Merged and Look-owned duplicates are not repeated in Settings -> Appearance.
+    for removed in [
+        "iroriUi.tileSize",
+        "iroriUi.libraryLayout",
+        "iroriUi.coverShape",
+        "iroriUi.coverCorners",
+        "iroriUi.coverCaption",
+        "iroriUi.showStoreBadges",
+        "iroriUi.storeBadgesAlways",
+        "iroriUi.coverCompatBadges",
+        "iroriUi.coverFavourite",
+        "iroriUi.coverCategories",
+        "iroriUi.libraryGreeting",
+        "iroriUi.libraryFocusCoverSize",
+        "iroriUi.systemAccent",
+        "disableAnimations",
+    ] {
+        assert!(
+            find(removed).is_none(),
+            "{removed} should not be duplicated"
+        );
+    }
+
+    // Legacy search terms still land on the unified Appearance fields.
+    assert!(search("disable animations").any(|f| f.path == "iroriUi.reduceMotion"));
+    assert!(search("system accent").any(|f| f.path == "iroriUi.accentColor"));
+}
+
+#[test]
+fn generic_tray_icon_option_is_linux_only_and_searchable() {
+    crate::i18n::register();
+    let field = find("iroriGenericTrayIcon").expect("iroriGenericTrayIcon");
+    assert_eq!(field.section, FieldSection::General);
+    assert_eq!(field.scope, Scope::App);
+    assert_eq!(field.supported_on_host(), cfg!(target_os = "linux"));
+    assert_eq!(
+        search("generic tray").any(|f| f.path == "iroriGenericTrayIcon"),
+        cfg!(target_os = "linux")
+    );
+}
+
+#[test]
+fn groups_within_section_and_subtab_are_contiguous() {
+    use std::collections::{HashMap, HashSet};
+
+    type Bucket = (FieldSection, Option<&'static str>);
+    type Seen = (Option<&'static str>, HashSet<&'static str>);
+
+    // SettingsForm emits a new group header whenever `spec.group` changes while
+    // iterating `FIELDS`. Splitting a group across non-contiguous positions in
+    // the same (section, subtab) renders duplicate headers.
+    let mut state: HashMap<Bucket, Seen> = HashMap::new();
+    for spec in FIELDS {
+        let bucket = (spec.section, crate::layout::subtab_of(spec));
+        let (current, closed) = state
+            .entry(bucket)
+            .or_insert_with(|| (None, HashSet::new()));
+        if *current != Some(spec.group) {
+            if let Some(prev) = *current {
+                closed.insert(prev);
+            }
+            assert!(
+                !closed.contains(spec.group),
+                "group {:?} is split non-contiguously in {:?} (subtab {:?}) at field {}",
+                spec.group,
+                spec.section,
+                bucket.1,
+                spec.path
+            );
+            *current = Some(spec.group);
+        }
+    }
+}
+
+#[test]
+fn broken_anticheat_is_linux_only_and_saves_heading_matches_page() {
+    let field = find("allowInstallationBrokenAnticheat").expect("allowInstallationBrokenAnticheat");
+    assert_eq!(field.supported_on_host(), cfg!(target_os = "linux"));
+    assert_eq!(FieldSection::Saves.label_key(), "settings.page.backup");
 }

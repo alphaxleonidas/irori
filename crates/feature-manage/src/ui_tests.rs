@@ -4,9 +4,10 @@
 use std::cell::RefCell;
 use std::path::Path;
 use std::rc::Rc;
-use std::sync::{Arc, Once};
+use std::sync::{Arc, Once, RwLock};
 
 use anyhow::{Result, bail};
+use futures::future::BoxFuture;
 use gpui_kit::{
     AppContext as _, Bounds, Modifiers, TestAppContext, VisualTestContext, WindowBounds,
     WindowOptions, px, size,
@@ -16,11 +17,42 @@ use irori_core::{
     InstallRequest, LaunchPlan, LaunchRequest, LoginFlow, MAIN_ACCOUNT, OpContext, Outcome, Paths,
     RemoveArgs, Runner, Store, StoreAccount, UpdateRequest, UserInfo, async_trait,
 };
-use irori_services::{Backend, DownloadItem, DownloadKind, DownloadQueueSnapshot, DownloadState};
+use irori_services::{
+    Backend, DownloadItem, DownloadKind, DownloadQueueSnapshot, DownloadState, Permission,
+    PowerAction, PowerSystem,
+};
 use irori_ui::models;
 
 use crate::onboarding::OnboardingStep;
 use crate::{AccountsView, DownloadsView, OnboardingEvent, OnboardingView, should_show_onboarding};
+
+struct FakePower;
+
+impl PowerSystem for FakePower {
+    fn permissions(&self) -> BoxFuture<'_, Vec<(PowerAction, Permission)>> {
+        Box::pin(async {
+            vec![
+                (PowerAction::Sleep, Permission::Yes),
+                (PowerAction::PowerOff, Permission::Yes),
+            ]
+        })
+    }
+
+    fn perform(&self, _: PowerAction) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+/// Coordinates tests that temporarily mutate shared `Paths` settings on disk
+/// (such as toggling `xbox`) so parallel `setup_with` calls never read a
+/// transient state from the process-wide test config directory.
+static SHARED_SETTINGS_LOCK: RwLock<()> = RwLock::new(());
+
+pub(crate) fn write_settings_lock() -> std::sync::RwLockWriteGuard<'static, ()> {
+    SHARED_SETTINGS_LOCK
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+}
 
 pub(crate) fn setup(cx: &mut TestAppContext) {
     setup_with(cx, Vec::new);
@@ -34,10 +66,22 @@ fn setup_with(cx: &mut TestAppContext, stores: impl FnOnce() -> Vec<DynStore>) {
         let dir = tempfile::tempdir().expect("temp dir").keep();
         Paths::init(Paths::under(&dir));
     });
-    let backend = Backend::start_for_tests(|_, _| stores()).expect("backend starts");
+    let backend = {
+        let _guard = SHARED_SETTINGS_LOCK
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        Backend::start_for_tests(|_, _| stores()).expect("backend starts")
+    };
+    // Never probe the host's real power manager (`logind`/D-Bus) asynchronously
+    // during UI tests, which would race header layout and click assertions.
+    backend.set_power_system(Arc::new(FakePower));
     cx.update(|cx| {
         gpui_kit::init(cx);
         irori_ui::init(backend, cx);
+        crate::downloads::set_power_choices_for_tests(
+            vec![PowerAction::Sleep, PowerAction::PowerOff],
+            cx,
+        );
     });
 }
 
@@ -71,7 +115,7 @@ fn onboarding_walks_to_the_library(cx: &mut TestAppContext) {
 
     let expected = [
         OnboardingStep::Welcome,
-        OnboardingStep::Stores,
+        OnboardingStep::Sources,
         OnboardingStep::InstallFolder,
         OnboardingStep::Done,
     ];
@@ -81,6 +125,388 @@ fn onboarding_walks_to_the_library(cx: &mut TestAppContext) {
     }
     assert_eq!(*events.borrow(), vec![OnboardingEvent::Finished]);
     assert!(!vcx.update(|_, cx| should_show_onboarding(cx)));
+}
+
+#[gpui_kit::test]
+fn onboarding_selects_detected_drive(cx: &mut TestAppContext) {
+    setup(cx);
+    let (handle, view) = cx.update(|cx| {
+        gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+            cx.new(|cx| {
+                let mut v = OnboardingView::with_heroic(false, window, cx);
+                v.set_drives(vec![
+                    crate::onboarding::DriveChoice {
+                        label: "/ · System".into(),
+                        path: "/home/test/Games/Irori".into(),
+                        free: Some(100 * 1024 * 1024 * 1024),
+                        total: Some(500 * 1024 * 1024 * 1024),
+                        is_default: true,
+                    },
+                    crate::onboarding::DriveChoice {
+                        label: "/mnt/Games".into(),
+                        path: "/mnt/Games/Games/Irori".into(),
+                        free: Some(400 * 1024 * 1024 * 1024),
+                        total: Some(1000 * 1024 * 1024 * 1024),
+                        is_default: false,
+                    },
+                ]);
+                v
+            })
+        })
+        .expect("window opens")
+    });
+    let mut vcx = VisualTestContext::from_window(handle, cx);
+    vcx.run_until_parked();
+    click(&mut vcx, "onboarding-next");
+    click(&mut vcx, "onboarding-next");
+    assert_eq!(
+        vcx.update(|_, cx| view.read(cx).step()),
+        OnboardingStep::InstallFolder
+    );
+    click(&mut vcx, "onboarding-drive-1");
+    assert_eq!(
+        vcx.update(|_, cx| view.read(cx).install_path.clone()),
+        "/mnt/Games/Games/Irori"
+    );
+}
+
+#[gpui_kit::test]
+fn onboarding_step2_shows_all_stores_rom_shortcut_and_steam_local_as_logged_out(
+    cx: &mut TestAppContext,
+) {
+    use gpui_kit::component::WindowExt as _;
+
+    // Steam local sentinel: account_id = "local", display_name = "", no signed-in account.
+    let steam_local_sentinel: DynStore = Arc::new(TestStore {
+        runner: Runner::Steam,
+        accounts: Vec::new(),
+        user: Some(UserInfo {
+            account_id: "local".into(),
+            display_name: String::new(),
+        }),
+    });
+    setup_with(cx, move || {
+        vec![
+            steam_local_sentinel,
+            TestStore::signed_out(Runner::Gog),
+            TestStore::signed_out(Runner::Zoom),
+            TestStore::signed_out(Runner::Itch),
+            TestStore::signed_out(Runner::Xbox),
+        ]
+    });
+    let options = cx.update(|cx| WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+            None,
+            size(px(1000.), px(900.)),
+            cx,
+        ))),
+        ..Default::default()
+    });
+    let (handle, view) = cx.update(|cx| {
+        gpui_kit::open_window(options, cx, |window, cx| {
+            cx.new(|cx| OnboardingView::with_heroic(false, window, cx))
+        })
+        .expect("window opens")
+    });
+    let mut vcx = VisualTestContext::from_window(handle, cx);
+    vcx.run_until_parked();
+
+    // Advance from Welcome (Step 1) to Sources (Step 2).
+    click(&mut vcx, "onboarding-next");
+    assert_eq!(
+        vcx.update(|_, cx| view.read(cx).step()),
+        OnboardingStep::Sources
+    );
+
+    // Item 1: Steam local sentinel must NOT appear as "Signed in"; Log in stays visible.
+    assert!(
+        vcx.debug_bounds("login-steam").is_some(),
+        "Steam local sentinel must keep the Log in button in Step 2"
+    );
+    assert!(
+        vcx.debug_bounds("onboarding-steam-signed-in").is_none(),
+        "Steam local sentinel must not display the Signed in tag"
+    );
+
+    // Item 2: Both enabled and opt-in stores appear directly without a collapsed "More stores" toggle.
+    assert!(
+        vcx.debug_bounds("onboarding-more-stores").is_none(),
+        "More stores toggle should be removed"
+    );
+    assert!(
+        vcx.debug_bounds("login-gog").is_some(),
+        "GOG should appear directly in Step 2"
+    );
+    assert!(
+        vcx.debug_bounds("login-zoom").is_some(),
+        "ZOOM Platform should appear directly in Step 2"
+    );
+    assert!(
+        vcx.debug_bounds("enable-login-itch").is_some(),
+        "opt-in itch.io should appear directly in Step 2"
+    );
+    assert!(
+        vcx.debug_bounds("enable-login-xbox").is_some(),
+        "opt-in Xbox should appear directly in Step 2"
+    );
+
+    // Item 5: Emulation / ROM setup shortcut renders even when no ROM folders are detected.
+    assert_eq!(vcx.update(|_, cx| view.read(cx).rom_systems), 0);
+    assert!(
+        vcx.debug_bounds("onboarding-emulation-setup").is_some(),
+        "ROM/emulation setup shortcut should render even with zero auto-detected ROMs"
+    );
+    click(&mut vcx, "onboarding-emulation-setup");
+    assert!(
+        vcx.update(|window, cx| window.has_active_dialog(cx)),
+        "clicking emulation shortcut should open the emulation setup dialog"
+    );
+    vcx.update(|window, cx| window.close_dialog(cx));
+    vcx.run_until_parked();
+
+    // Advance to Done (Step 4) without finishing (avoid writing onboarding-done marker)
+    // and verify Steam local sentinel is not counted as signed in.
+    click(&mut vcx, "onboarding-next");
+    click(&mut vcx, "onboarding-next");
+    assert_eq!(
+        vcx.update(|_, cx| view.read(cx).step()),
+        OnboardingStep::Done
+    );
+    assert!(
+        vcx.update(|_, cx| crate::onboarding::signed_in_store_names(&view.read(cx).stores))
+            .is_empty(),
+        "Steam local sentinel must not appear as signed in on Step 4"
+    );
+}
+
+#[gpui_kit::test]
+fn getting_started_clicking_default_grid_or_comfortable_marks_look_done(cx: &mut TestAppContext) {
+    setup(cx);
+    let options = cx.update(|cx| WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+            None,
+            size(px(900.), px(900.)),
+            cx,
+        ))),
+        ..Default::default()
+    });
+    let (handle, _view) = cx.update(|cx| {
+        gpui_kit::open_window(options, cx, |window, cx| {
+            cx.new(|cx| crate::onboarding::hub::GettingStarted::new(window, cx))
+        })
+        .expect("window opens")
+    });
+    let mut vcx = VisualTestContext::from_window(handle, cx);
+    vcx.run_until_parked();
+
+    // Start from default UiPrefs (Grid + Comfortable) and unconfirmed HubState.
+    vcx.update(|window, cx| {
+        crate::onboarding::hub::reset_hub_state_for_tests(cx);
+        window.refresh();
+        let _ = window.draw(cx);
+    });
+    vcx.run_until_parked();
+    assert!(!vcx.read(|cx| crate::onboarding::hub::hub_state_for_tests(cx).look));
+    assert!(
+        vcx.debug_bounds("hub-look-done").is_some(),
+        "Keep defaults button should be visible before confirming look"
+    );
+
+    // Clicking the already-default Grid layout must mark state.look = true.
+    click(&mut vcx, "hub-layout-0");
+    assert!(
+        vcx.read(|cx| crate::onboarding::hub::hub_state_for_tests(cx).look),
+        "clicking default Grid layout must mark state.look = true"
+    );
+    assert!(
+        vcx.debug_bounds("hub-look-done").is_none(),
+        "Keep defaults button hides once look is confirmed"
+    );
+
+    // Reset HubState and verify clicking default Comfortable density also marks state.look = true.
+    vcx.update(|window, cx| {
+        crate::onboarding::hub::reset_hub_state_for_tests(cx);
+        window.refresh();
+        let _ = window.draw(cx);
+    });
+    vcx.run_until_parked();
+    assert!(!vcx.read(|cx| crate::onboarding::hub::hub_state_for_tests(cx).look));
+    click(&mut vcx, "hub-density-1");
+    assert!(
+        vcx.read(|cx| crate::onboarding::hub::hub_state_for_tests(cx).look),
+        "clicking default Comfortable density must mark state.look = true"
+    );
+}
+
+#[gpui_kit::test]
+fn getting_started_dialog_scrolls_all_sections_and_expands_at_smaller_interface_size(
+    cx: &mut TestAppContext,
+) {
+    use gpui_kit::component::WindowExt as _;
+    use gpui_kit::{
+        Context, IntoElement, Render, ScrollDelta, ScrollWheelEvent, Styled as _, Window, div,
+        point,
+    };
+
+    struct EmptyHost;
+    impl Render for EmptyHost {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full()
+        }
+    }
+
+    setup(cx);
+    let options = cx.update(|cx| WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+            None,
+            size(px(1280.), px(760.)),
+            cx,
+        ))),
+        ..Default::default()
+    });
+    let (handle, _host) = cx.update(|cx| {
+        gpui_kit::open_window(options, cx, |_, cx| cx.new(|_| EmptyHost)).expect("window opens")
+    });
+    let mut vcx = VisualTestContext::from_window(handle, cx);
+    vcx.run_until_parked();
+
+    let draw = |vcx: &mut VisualTestContext| {
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+    };
+
+    let ui_100 = irori_core::settings::UiPrefs {
+        font_size: 16.0,
+        ..Default::default()
+    };
+    vcx.update(|window, cx| {
+        irori_ui::theme::apply(&ui_100, None, cx);
+        crate::onboarding::hub::reset_hub_state_for_tests(cx);
+        crate::open_getting_started(window, cx);
+    });
+    draw(&mut vcx);
+
+    let viewport_100 = vcx
+        .debug_bounds("hub-steps-viewport")
+        .expect("steps viewport must render");
+    let close_100 = vcx
+        .debug_bounds("hub-close")
+        .expect("Done button must render");
+    let dialog_100 = vcx
+        .debug_bounds("dialog-0")
+        .expect("Getting started dialog must render");
+    assert!(
+        close_100.bottom() <= dialog_100.bottom(),
+        "Done button must stay inside dialog bounds: close={close_100:?}, dialog={dialog_100:?}"
+    );
+    assert!(
+        dialog_100.bottom() <= px(760.),
+        "Getting started dialog must stay inside window height: dialog={dialog_100:?}"
+    );
+
+    let play_before = vcx
+        .debug_bounds("hub-play")
+        .expect("While you play section must render");
+    let tips_before = vcx
+        .debug_bounds("hub-tips")
+        .expect("Good to know tips section must render");
+    assert!(
+        tips_before.bottom() > viewport_100.bottom(),
+        "Getting started content should overflow a 760px window before scrolling: tips={tips_before:?}, viewport={viewport_100:?}"
+    );
+
+    // Scroll down inside the steps viewport; both "While you play" and the
+    // final tips section must move into view without clipping.
+    for _ in 0..8 {
+        vcx.simulate_event(ScrollWheelEvent {
+            position: viewport_100.center(),
+            delta: ScrollDelta::Pixels(point(px(0.), px(-240.))),
+            ..Default::default()
+        });
+        draw(&mut vcx);
+    }
+
+    let viewport_after = vcx
+        .debug_bounds("hub-steps-viewport")
+        .expect("steps viewport must remain rendered after scrolling");
+    let play_after = vcx
+        .debug_bounds("hub-play")
+        .expect("While you play section must remain rendered");
+    let tips_after = vcx
+        .debug_bounds("hub-tips")
+        .expect("Good to know tips section must remain rendered");
+    assert!(
+        play_after.top() < play_before.top() && tips_after.top() < tips_before.top(),
+        "steps list must scroll vertically: play before={play_before:?} after={play_after:?}, tips before={tips_before:?} after={tips_after:?}"
+    );
+    assert!(
+        tips_after.bottom() <= viewport_after.bottom() + px(1.),
+        "bottom of tips must scroll completely inside the viewport: tips={tips_after:?}, viewport={viewport_after:?}"
+    );
+
+    // Reduce interface size to 88% (14 px base) and reopen the dialog:
+    // the viewport must not shrink to cut off more of "While you play",
+    // and scrolling must still reach the bottom cleanly.
+    let mut ui_88 = ui_100.clone();
+    ui_88.font_size = 14.0;
+    vcx.update(|window, cx| {
+        window.close_dialog(cx);
+        irori_ui::theme::apply(&ui_88, None, cx);
+        crate::open_getting_started(window, cx);
+    });
+    draw(&mut vcx);
+
+    let viewport_88 = vcx
+        .debug_bounds("hub-steps-viewport")
+        .expect("steps viewport must render at 88% interface size");
+    let play_88_before = vcx
+        .debug_bounds("hub-play")
+        .expect("While you play section must render at 88%");
+    let tips_88_before = vcx
+        .debug_bounds("hub-tips")
+        .expect("tips must render at 88%");
+    assert!(
+        viewport_88.size.height >= viewport_100.size.height,
+        "reducing interface size must not shrink the steps viewport: 88%={viewport_88:?}, 100%={viewport_100:?}"
+    );
+    let visible_play_100 = (viewport_100.bottom() - play_before.top())
+        .max(px(0.))
+        .min(play_before.size.height);
+    let visible_play_88 = (viewport_88.bottom() - play_88_before.top())
+        .max(px(0.))
+        .min(play_88_before.size.height);
+    let visible_ratio_100 = visible_play_100 / play_before.size.height;
+    let visible_ratio_88 = visible_play_88 / play_88_before.size.height;
+    assert!(
+        visible_ratio_88 >= visible_ratio_100,
+        "reducing interface size must not hide more of While you play: 88%={visible_ratio_88:.2} ({visible_play_88:?}/{:?}), 100%={visible_ratio_100:.2} ({visible_play_100:?}/{:?})",
+        play_88_before.size.height,
+        play_before.size.height
+    );
+
+    if tips_88_before.bottom() > viewport_88.bottom() {
+        for _ in 0..8 {
+            vcx.simulate_event(ScrollWheelEvent {
+                position: viewport_88.center(),
+                delta: ScrollDelta::Pixels(point(px(0.), px(-240.))),
+                ..Default::default()
+            });
+            draw(&mut vcx);
+        }
+    }
+    let viewport_88_after = vcx
+        .debug_bounds("hub-steps-viewport")
+        .expect("steps viewport must remain rendered at 88%");
+    let tips_88_after = vcx
+        .debug_bounds("hub-tips")
+        .expect("tips must remain rendered at 88%");
+    assert!(
+        tips_88_after.bottom() <= viewport_88_after.bottom() + px(1.),
+        "at 88% interface size, all content must be reachable without clipping: tips={tips_88_after:?}, viewport={viewport_88_after:?}"
+    );
 }
 
 fn queued(runner: Runner, app: &str, state: DownloadState) -> DownloadItem {
@@ -407,6 +833,197 @@ fn downloads_empty_renders_multiple_disk_pills(cx: &mut TestAppContext) {
     );
 }
 
+#[gpui_kit::test]
+fn downloads_bento_telemetry_is_side_by_side_wide_and_stacks_narrow(cx: &mut TestAppContext) {
+    setup(cx);
+    let sample_disks = || {
+        vec![irori_services::QueueDisk {
+            folder: std::path::PathBuf::from("/mnt/games"),
+            label: Some("/mnt/games · NVMe Games".into()),
+            needed: 143_u64 << 30,
+            free: Some(412_u64 << 30),
+            total: Some(930_u64 << 30),
+        }]
+    };
+    let sample_web = || irori_services::WebDownloadSnapshot {
+        active: vec![
+            irori_services::WebDownload {
+                id: "w1".into(),
+                title: "First Archive".into(),
+                state: irori_services::WebDownloadState::Running,
+                bytes_total: 100 << 20,
+                bytes_done: 45 << 20,
+                download_speed: 50 << 20,
+                ..Default::default()
+            },
+            irori_services::WebDownload {
+                id: "w2".into(),
+                title: "Second Archive".into(),
+                state: irori_services::WebDownloadState::Running,
+                bytes_total: 100 << 20,
+                bytes_done: 20 << 20,
+                download_speed: 33 << 20,
+                ..Default::default()
+            },
+        ],
+        finished: Vec::new(),
+        paused: false,
+        total_speed: 83 << 20,
+    };
+
+    cx.update(|cx| {
+        let downloads = models(cx).downloads.clone();
+        downloads.update(cx, |m, cx| {
+            m.web = sample_web();
+            cx.notify();
+        });
+    });
+
+    // Wide window: Transfer rate (~60%) sits to the left of Storage (~40%).
+    let wide_opts = cx.update(|cx| WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+            None,
+            size(px(1280.), px(800.)),
+            cx,
+        ))),
+        ..Default::default()
+    });
+    let (wide_handle, wide_view) = cx.update(|cx| {
+        gpui_kit::open_window(wide_opts, cx, |window, cx| {
+            cx.new(|cx| DownloadsView::new(window, cx))
+        })
+        .expect("wide window opens")
+    });
+    let mut wide = VisualTestContext::from_window(wide_handle, cx);
+    wide.run_until_parked();
+    wide.update(|window, cx| {
+        wide_view.update(cx, |v, cx| {
+            v.set_disks_for_tests(sample_disks());
+            v.record_web_speed_for_tests(60 << 20, 10 << 20);
+            v.record_web_speed_for_tests(83 << 20, 45 << 20);
+            cx.notify();
+        });
+        window.refresh();
+        let _ = window.draw(cx);
+    });
+    let summary = wide.read(|cx| wide_view.read(cx).summary_for_tests(cx));
+    assert!(
+        summary.contains("1 more downloading") && !summary.contains("waiting"),
+        "concurrent downloads summary should not say waiting: {summary}"
+    );
+    let speed_wide = wide
+        .debug_bounds("downloads-telemetry-speed")
+        .expect("speed bento card rendered wide");
+    let storage_wide = wide
+        .debug_bounds("downloads-telemetry-storage")
+        .expect("storage bento card rendered wide");
+    assert!(
+        speed_wide.right() <= storage_wide.left(),
+        "wide Bento cards should sit side by side: speed={speed_wide:?}, storage={storage_wide:?}"
+    );
+    assert!(
+        speed_wide.size.width > storage_wide.size.width,
+        "Transfer rate card (~60%) should be wider than Storage card (~40%)"
+    );
+
+    // Narrow window: Bento stacks vertically.
+    let narrow_opts = cx.update(|cx| WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+            None,
+            size(px(720.), px(800.)),
+            cx,
+        ))),
+        ..Default::default()
+    });
+    let (narrow_handle, narrow_view) = cx.update(|cx| {
+        gpui_kit::open_window(narrow_opts, cx, |window, cx| {
+            cx.new(|cx| DownloadsView::new(window, cx))
+        })
+        .expect("narrow window opens")
+    });
+    let mut narrow = VisualTestContext::from_window(narrow_handle, cx);
+    narrow.run_until_parked();
+    narrow.update(|window, cx| {
+        narrow_view.update(cx, |v, cx| {
+            v.set_disks_for_tests(sample_disks());
+            v.record_web_speed_for_tests(83 << 20, 45 << 20);
+            cx.notify();
+        });
+        window.refresh();
+        let _ = window.draw(cx);
+    });
+    let speed_narrow = narrow
+        .debug_bounds("downloads-telemetry-speed")
+        .expect("speed bento card rendered narrow");
+    let storage_narrow = narrow
+        .debug_bounds("downloads-telemetry-storage")
+        .expect("storage bento card rendered narrow");
+    assert!(
+        speed_narrow.bottom() <= storage_narrow.top(),
+        "narrow Bento cards should stack vertically: speed={speed_narrow:?}, storage={storage_narrow:?}"
+    );
+}
+
+#[gpui_kit::test]
+fn downloads_installing_row_exposes_visible_cancel_and_add_to_library_fallback(
+    cx: &mut TestAppContext,
+) {
+    setup(cx);
+    cx.update(|cx| {
+        let downloads = models(cx).downloads.clone();
+        downloads.update(cx, |m, cx| {
+            m.web = irori_services::WebDownloadSnapshot {
+                active: vec![irori_services::WebDownload {
+                    id: "inst1".into(),
+                    title: "Repack Setup".into(),
+                    state: irori_services::WebDownloadState::Installing,
+                    ..Default::default()
+                }],
+                finished: vec![irori_services::WebDownload {
+                    id: "done1".into(),
+                    title: "Custom Folder Game".into(),
+                    state: irori_services::WebDownloadState::Done,
+                    post_action: irori_services::PostAction::AddToLibrary,
+                    ..Default::default()
+                }],
+                paused: false,
+                total_speed: 0,
+            };
+            cx.notify();
+        });
+    });
+
+    let options = cx.update(|cx| WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+            None,
+            size(px(1100.), px(800.)),
+            cx,
+        ))),
+        ..Default::default()
+    });
+    let (handle, _) = cx.update(|cx| {
+        gpui_kit::open_window(options, cx, |window, cx| {
+            cx.new(|cx| DownloadsView::new(window, cx))
+        })
+        .expect("window opens")
+    });
+    let mut vcx = VisualTestContext::from_window(handle, cx);
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        window.refresh();
+        let _ = window.draw(cx);
+    });
+
+    assert!(
+        vcx.debug_bounds("web-cancel-install-inst1").is_some(),
+        "visible Cancel button must be rendered directly on active Installing row"
+    );
+    assert!(
+        vcx.debug_bounds("web-add-library-done1").is_some(),
+        "completed download with AddToLibrary fallback must expose Add to library button"
+    );
+}
+
 /// A store with fixed accounts and no games.
 struct TestStore {
     runner: Runner,
@@ -695,6 +1312,14 @@ fn accounts_page_separates_sections_and_features_steam_on_wide_window(cx: &mut T
         itch.top() > zoom.bottom(),
         "turned-off stores appear in the inactive section below available stores"
     );
+    assert!(
+        vcx.debug_bounds("accounts-summary").is_some(),
+        "connected header shows consolidated store and game summary"
+    );
+    assert!(
+        vcx.debug_bounds("accounts-sync-all").is_some(),
+        "connected header exposes global Sync all action"
+    );
 }
 
 #[gpui_kit::test]
@@ -737,11 +1362,68 @@ fn accounts_page_caps_available_grid_columns_on_ultrawide(cx: &mut TestAppContex
     let nile = card("account-nile");
     let zoom = card("account-zoom");
     assert_eq!(legendary.top(), gog.top());
-    assert_eq!(gog.top(), nile.top());
     assert!(
-        zoom.top() > legendary.bottom(),
-        "4 available cards wrap to a second row even on ultrawide screens"
+        nile.top() > legendary.bottom(),
+        "available stores cap at 2 columns so 4 stores balance cleanly into 2x2"
     );
+    assert_eq!(nile.top(), zoom.top());
+    assert!(
+        vcx.debug_bounds("accounts-summary").is_none(),
+        "no connected summary pill when every store is signed out"
+    );
+    assert!(
+        vcx.debug_bounds("accounts-sync-all").is_none(),
+        "no Sync all button when no stores are connected"
+    );
+}
+
+#[gpui_kit::test]
+fn accounts_opt_in_stores_show_turn_off_and_xbox_shows_region(cx: &mut TestAppContext) {
+    setup_with(cx, || {
+        vec![
+            TestStore::signed_out(Runner::Zoom),
+            TestStore::signed_in(Runner::Xbox, "Edward"),
+        ]
+    });
+    let _settings_guard = SHARED_SETTINGS_LOCK
+        .write()
+        .unwrap_or_else(|e| e.into_inner());
+    cx.update(|cx| {
+        irori_ui::backend(cx).settings.update_app(|s| s.xbox = true);
+    });
+    let (handle, _view) = cx.update(|cx| {
+        gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+            cx.new(|cx| AccountsView::new(window, cx))
+        })
+        .expect("window opens")
+    });
+    let mut vcx = VisualTestContext::from_window(handle, cx);
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    vcx.run_until_parked();
+
+    assert!(vcx.debug_bounds("turn-off-zoom").is_some());
+    assert!(vcx.debug_bounds("turn-off-xbox").is_some());
+    assert_eq!(
+        vcx.debug_bounds("accounts-xbox-market").is_some(),
+        cfg!(target_os = "linux")
+    );
+
+    // Toggle Xbox (not Zoom) so parallel Accounts tests that expect Zoom
+    // enabled under the shared test settings directory cannot race.
+    click(&mut vcx, "turn-off-xbox");
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    vcx.run_until_parked();
+    assert!(
+        !vcx.update(|_, cx| irori_ui::backend(cx).settings.app().xbox),
+        "clicking Turn off disables the opt-in store"
+    );
+    assert!(vcx.debug_bounds("turn-off-xbox").is_none());
+    assert!(vcx.debug_bounds("accounts-xbox-market").is_none());
 }
 
 /// Steam without an account offers to read its library from the Steam
@@ -870,38 +1552,41 @@ fn rockstar_card_after_adopting_a_prefix(cx: &mut TestAppContext) {
     assert!(vcx.debug_bounds("launcher-rockstar-close").is_some());
     assert!(vcx.debug_bounds("launcher-rockstar-set-up").is_none());
     assert!(
-        vcx.debug_bounds("launcher-xbox-windows-only").is_some(),
-        "the Xbox app's card says it is Windows-only"
-    );
-    assert!(
         vcx.debug_bounds("launcher-ea-installed-only").is_some(),
         "the EA app's card says why owned games it hasn't installed aren't listed"
     );
-    // The note takes the card's width, so its text wraps there instead of
-    // keeping its own length and running over the neighbouring card. (The
-    // test platform's glyphs are too narrow for the text to overflow, so
-    // the width is what is checked.)
     vcx.simulate_resize(size(px(1400.), px(900.)));
     vcx.run_until_parked();
-    let card = vcx
-        .debug_bounds("launcher-xbox-card")
-        .expect("the Xbox card");
-    let note = vcx
-        .debug_bounds("launcher-xbox-windows-only")
-        .expect("the note");
-    assert!(
-        note.left() >= card.left() && note.right() <= card.right(),
-        "{note:?} stays within {card:?}"
-    );
-    assert!(
-        note.size.width >= card.size.width * 0.8,
-        "{note:?} fills {card:?}"
-    );
-    if std::env::var_os(irori_launchers::XBOX_CLIENT_ID_VAR).is_none() {
-        let sign_in = vcx
-            .debug_bounds("launcher-xbox-sign-in")
-            .expect("the Xbox account's sign-in, on every system");
-        assert!(sign_in.right() <= card.right());
+    if cfg!(target_os = "linux") {
+        assert!(
+            vcx.debug_bounds("launcher-xbox-card").is_none(),
+            "Linux hosts Xbox Live inside the unified Xbox store card instead of a Windows-only launcher card"
+        );
+    } else {
+        assert!(
+            vcx.debug_bounds("launcher-xbox-windows-only").is_some(),
+            "the Xbox app's card says it is Windows-only"
+        );
+        let card = vcx
+            .debug_bounds("launcher-xbox-card")
+            .expect("the Xbox card");
+        let note = vcx
+            .debug_bounds("launcher-xbox-windows-only")
+            .expect("the note");
+        assert!(
+            note.left() >= card.left() && note.right() <= card.right(),
+            "{note:?} stays within {card:?}"
+        );
+        assert!(
+            note.size.width >= card.size.width * 0.8,
+            "{note:?} fills {card:?}"
+        );
+        if std::env::var_os(irori_launchers::XBOX_CLIENT_ID_VAR).is_none() {
+            let sign_in = vcx
+                .debug_bounds("launcher-xbox-sign-in")
+                .expect("the Xbox account's sign-in");
+            assert!(sign_in.right() <= card.right());
+        }
     }
 
     click(&mut vcx, "launcher-rockstar-remove");
@@ -1239,7 +1924,7 @@ fn steam_library_dialog_keeps_cancel_button_inside_footer(cx: &mut TestAppContex
 }
 
 #[gpui_kit::test]
-fn wine_manager_fills_width_and_switches_large_tabs(cx: &mut TestAppContext) {
+fn wine_manager_uses_two_tabs_and_constrains_width(cx: &mut TestAppContext) {
     setup(cx);
     let options = cx.update(|_| WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds::new(
@@ -1257,22 +1942,108 @@ fn wine_manager_fills_width_and_switches_large_tabs(cx: &mut TestAppContext) {
     let mut vcx = VisualTestContext::from_window(handle, cx);
     vcx.run_until_parked();
 
-    let viewport = vcx.update(|window, _| window.viewport_size());
     let header = vcx
         .debug_bounds("wine-header")
         .expect("wine header is rendered");
     assert!(
-        header.size.width >= px(2300.) && header.size.width >= viewport.width - px(2.),
-        "wine manager fills width: header={:?}, viewport={:?}",
-        header.size.width,
-        viewport.width
+        header.size.width <= px(1320.),
+        "wine manager constrains width on ultrawide: header={:?}",
+        header.size.width
     );
-
-    click(&mut vcx, "wine-tab-system");
-    assert!(vcx.debug_bounds("wine-content").is_some());
+    assert_eq!(
+        header.left(),
+        px(0.),
+        "wine header aligns left like other Settings sections: {header:?}"
+    );
+    let content = vcx
+        .debug_bounds("wine-content")
+        .expect("wine content is rendered");
+    assert_eq!(
+        content.left(),
+        px(0.),
+        "wine builds content aligns left: {content:?}"
+    );
+    let app = vcx.read(|cx| models(cx).settings.read(cx).app.clone());
+    assert!(
+        !app.download_proton_to_steam && !app.auto_update_components,
+        "Steam Proton sharing and auto-updates remain opt-in by default"
+    );
+    assert!(vcx.debug_bounds("wine-controls").is_some());
+    assert!(vcx.debug_bounds("wine-installed-pane").is_some());
+    let available = irori_runtime::manager::ReleaseKind::available();
+    if !available.is_empty() {
+        assert!(vcx.debug_bounds("wine-catalog-pane").is_some());
+    }
+    if available.len() > 5 {
+        click(&mut vcx, "wine-more-builds");
+        let list = vcx
+            .debug_bounds("wine-more-builds-list")
+            .expect("More builds popover opens");
+        let desc = vcx
+            .debug_bounds("more-src-desc-Wine-Kron4ek")
+            .expect("popover source description renders");
+        assert!(
+            desc.left() >= list.left() && desc.right() <= list.right(),
+            "popover description stays within list bounds: desc={desc:?}, list={list:?}"
+        );
+    }
 
     click(&mut vcx, "wine-tab-prefixes");
     assert!(vcx.debug_bounds("wine-header").is_some());
+    assert!(vcx.debug_bounds("wine-controls").is_none());
+    let prefixes = vcx
+        .debug_bounds("wine-prefixes-content")
+        .expect("wine prefixes content is rendered");
+    assert_eq!(
+        prefixes.left(),
+        px(0.),
+        "wine prefixes content aligns left: {prefixes:?}"
+    );
+
+    click(&mut vcx, "wine-tab-builds");
+    assert!(vcx.debug_bounds("wine-content").is_some());
+    assert!(vcx.debug_bounds("wine-installed-pane").is_some());
+}
+
+#[gpui_kit::test]
+fn wine_manager_switches_panes_on_narrow_viewport(cx: &mut TestAppContext) {
+    if irori_runtime::manager::ReleaseKind::available().is_empty() {
+        return;
+    }
+    setup(cx);
+    let options = cx.update(|_| WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+            Default::default(),
+            size(px(820.), px(900.)),
+        ))),
+        ..Default::default()
+    });
+    let (handle, _view) = cx.update(|cx| {
+        gpui_kit::open_window(options, cx, |window, cx| {
+            cx.new(|cx| crate::WineManagerView::new(window, cx))
+        })
+        .expect("window opens")
+    });
+    let mut vcx = VisualTestContext::from_window(handle, cx);
+    vcx.run_until_parked();
+    vcx.update_window(handle, |_, w, cx| {
+        w.refresh();
+        let _ = w.draw(cx);
+    })
+    .unwrap();
+    vcx.run_until_parked();
+
+    assert!(vcx.debug_bounds("wine-pane-installed").is_some());
+    assert!(vcx.debug_bounds("wine-pane-download").is_some());
+    assert!(vcx.debug_bounds("wine-installed-pane").is_some());
+    assert!(vcx.debug_bounds("wine-catalog-pane").is_none());
+
+    click(&mut vcx, "wine-pane-download");
+    assert!(vcx.debug_bounds("wine-catalog-pane").is_some());
+    assert!(vcx.debug_bounds("wine-installed-pane").is_none());
+
+    click(&mut vcx, "wine-pane-installed");
+    assert!(vcx.debug_bounds("wine-installed-pane").is_some());
 }
 
 #[gpui_kit::test]
@@ -1302,6 +2073,7 @@ fn emulators_page_constrains_width_and_hides_search_on_achievements(cx: &mut Tes
         content.size.width < px(2000.),
         "emulators page keeps a comfortable max width on ultrawide windows"
     );
+    assert!(vcx.debug_bounds("emulator-tabs").is_some());
     assert!(vcx.debug_bounds("emulators-search").is_some());
 
     click(&mut vcx, "emulators-tab-systems");
@@ -1314,16 +2086,25 @@ fn emulators_page_constrains_width_and_hides_search_on_achievements(cx: &mut Tes
     );
 }
 
-#[gpui_kit::test]
-fn emulators_page_opens_retroarch_cores_dialog(cx: &mut TestAppContext) {
-    setup(cx);
-    let (handle, _view) = cx.update(|cx| {
-        gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
-            cx.new(|cx| crate::EmulatorsView::new(window, cx))
+fn open_emulators_window(cx: &mut TestAppContext, w: f32, h: f32) -> VisualTestContext {
+    let (handle, _) = cx.update(|cx| {
+        let bounds = Bounds::centered(None, size(px(w), px(h)), cx);
+        let opts = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            ..Default::default()
+        };
+        gpui_kit::open_window(opts, cx, |w, cx| {
+            cx.new(|cx| crate::EmulatorsView::new(w, cx))
         })
         .expect("window opens")
     });
-    let mut vcx = VisualTestContext::from_window(handle, cx);
+    VisualTestContext::from_window(handle, cx)
+}
+
+#[gpui_kit::test]
+fn emulators_page_opens_retroarch_cores_dialog(cx: &mut TestAppContext) {
+    setup(cx);
+    let mut vcx = open_emulators_window(cx, 1200., 1200.);
     for _ in 0..200 {
         vcx.run_until_parked();
         if vcx.debug_bounds("manage-retroarch-cores").is_some() {
@@ -1340,6 +2121,65 @@ fn emulators_page_opens_retroarch_cores_dialog(cx: &mut TestAppContext) {
         vcx.debug_bounds("retroarch-cores-dialog").is_some(),
         "clicking Manage cores opens the dedicated RetroArch cores modal"
     );
+}
+
+#[gpui_kit::test]
+fn emulators_page_features_retroarch_avoids_false_bios_badge_and_lists_ra_engines(
+    cx: &mut TestAppContext,
+) {
+    setup(cx);
+    let mut vcx = open_emulators_window(cx, 1400., 1200.);
+    let ra_dl = irori_engines::engine("retroarch")
+        .unwrap()
+        .downloadable_on(irori_engines::Host::current());
+    let standalone_id = if ra_dl {
+        "engine-duckstation"
+    } else {
+        "engine-mame"
+    };
+    for _ in 0..200 {
+        vcx.run_until_parked();
+        if vcx.debug_bounds("engine-retroarch").is_some()
+            && (!ra_dl || vcx.debug_bounds(standalone_id).is_some())
+        {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    for _ in 0..2 {
+        vcx.update(|w, cx| _ = w.draw(cx));
+        vcx.run_until_parked();
+    }
+    assert!(
+        vcx.debug_bounds("expand-manual-engines").is_none(),
+        "manual setup section renders expanded without a collapse banner"
+    );
+
+    let retro = vcx.debug_bounds("engine-retroarch").expect("RetroArch");
+    let standalone = vcx.debug_bounds(standalone_id).expect("standalone card");
+    assert!(
+        retro.size.width > standalone.size.width * 1.5,
+        "RetroArch spans full width: retro={retro:?}, standalone={standalone:?}"
+    );
+    assert!(
+        standalone.top() >= retro.bottom(),
+        "standalone grid starts below RetroArch"
+    );
+    assert!(vcx.debug_bounds("systems-attention-badge").is_none());
+
+    click(&mut vcx, "emulators-tab-achievements");
+    for id in [
+        "retro-engine-retroarch",
+        "retro-engine-pcsx2",
+        "retro-engine-ppsspp",
+        "retro-engine-dolphin",
+        "retro-engine-duckstation",
+    ] {
+        assert!(
+            vcx.debug_bounds(id).is_some(),
+            "Achievements tab lists supported emulator {id} even before sign-in"
+        );
+    }
 }
 
 #[gpui_kit::test]
@@ -1399,6 +2239,7 @@ fn downloads_view_draws_irori_banner_states_and_clears_restarting_on_failure(
             checking: false,
             checked_at: Some(1_700_000_000),
             install: SelfInstall::Idle,
+            can_run_in_terminal: false,
         },
     );
     assert!(vcx.debug_bounds("irori-self-update-banner").is_some());
@@ -1424,6 +2265,7 @@ fn downloads_view_draws_irori_banner_states_and_clears_restarting_on_failure(
             checking: false,
             checked_at: Some(1_700_000_000),
             install: SelfInstall::Downloading { percent: Some(60) },
+            can_run_in_terminal: false,
         },
     );
     assert!(vcx.debug_bounds("irori-self-update-banner").is_some());
@@ -1451,6 +2293,7 @@ fn downloads_view_draws_irori_banner_states_and_clears_restarting_on_failure(
             install: SelfInstall::Failed {
                 error: "GitHub's rate limit was reached. Try again in about 42 minutes, or download it from the release page.".into(),
             },
+            can_run_in_terminal: false,
         },
     );
     let banner = vcx
@@ -1489,12 +2332,13 @@ fn downloads_view_draws_irori_banner_states_and_clears_restarting_on_failure(
             install: SelfInstall::RolledBack {
                 version: "9.9.9".into(),
             },
+            can_run_in_terminal: false,
         },
     );
     assert!(vcx.debug_bounds("irori-self-update-banner").is_some());
     assert!(vcx.debug_bounds("irori-rollback-warning").is_some());
 
-    // 5. SystemPackage (manual check shows Copy command, never self-install).
+    // 5. SystemPackage (shows Update in terminal + Copy command, never self-install).
     draw_status(
         &mut vcx,
         AppUpdateStatus {
@@ -1503,15 +2347,17 @@ fn downloads_view_draws_irori_banner_states_and_clears_restarting_on_failure(
             self_update_channel: None,
             available: Some(release),
             dismissed: false,
-            announce: false,
+            announce: true,
             updated: false,
             checking: false,
             checked_at: Some(1_700_000_000),
             install: SelfInstall::Unavailable,
+            can_run_in_terminal: true,
         },
     );
     assert!(vcx.debug_bounds("irori-self-update-banner").is_some());
     assert!(vcx.debug_bounds("irori-copy-command").is_some());
+    assert!(vcx.debug_bounds("irori-run-in-terminal").is_some());
     assert!(vcx.debug_bounds("irori-install-update").is_none());
 
     // 6. Ready (prefers staged Ready version even when `available` is cleared).
@@ -1530,6 +2376,7 @@ fn downloads_view_draws_irori_banner_states_and_clears_restarting_on_failure(
             install: SelfInstall::Ready {
                 version: "9.9.9".into(),
             },
+            can_run_in_terminal: false,
         },
     );
     assert!(vcx.debug_bounds("irori-self-update-banner").is_some());
@@ -1550,5 +2397,551 @@ fn downloads_view_draws_irori_banner_states_and_clears_restarting_on_failure(
     assert!(
         !vcx.read(|cx| models(cx).app_update.read(cx).restarting),
         "restarting must clear after a failed restart"
+    );
+}
+
+#[gpui_kit::test]
+fn onboarding_step2_supports_steam_opt_in_and_store_disconnect(cx: &mut TestAppContext) {
+    setup_with(cx, || {
+        vec![
+            TestStore::signed_out(Runner::Steam),
+            TestStore::signed_in(Runner::Gog, "Alice"),
+            TestStore::signed_out(Runner::Legendary),
+        ]
+    });
+    let _settings_guard = SHARED_SETTINGS_LOCK
+        .write()
+        .unwrap_or_else(|e| e.into_inner());
+    cx.update(|cx| {
+        irori_ui::backend(cx)
+            .settings
+            .update_app(|s| s.steam_local = false);
+    });
+    let options = cx.update(|cx| WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+            None,
+            size(px(1000.), px(900.)),
+            cx,
+        ))),
+        ..Default::default()
+    });
+    let (handle, _view) = cx.update(|cx| {
+        gpui_kit::open_window(options, cx, |window, cx| {
+            cx.new(|cx| OnboardingView::with_heroic(false, window, cx))
+        })
+        .expect("window opens")
+    });
+    let mut vcx = VisualTestContext::from_window(handle, cx);
+    vcx.run_until_parked();
+
+    click(&mut vcx, "onboarding-next");
+    assert!(
+        vcx.debug_bounds("onboarding-steam-connect").is_some(),
+        "Step 2 exposes 1-click Connect for Steam when steam_local is off"
+    );
+    assert!(
+        vcx.debug_bounds("login-steam").is_some(),
+        "Step 2 keeps Log in for Steam when steam_local is off"
+    );
+    assert!(
+        vcx.debug_bounds("onboarding-disconnect-gog").is_some(),
+        "signed-in store exposes Disconnect in Step 2"
+    );
+    assert!(
+        vcx.debug_bounds("onboarding-disconnect-all").is_some(),
+        "Step 2 exposes Disconnect all when at least one store is connected"
+    );
+
+    // Restore shared test setting so parallel tests keep default steam_local = true.
+    vcx.update(|_, cx| {
+        irori_ui::backend(cx)
+            .settings
+            .update_app(|s| s.steam_local = true);
+    });
+}
+
+#[gpui_kit::test]
+fn accounts_page_exposes_disconnect_actions_and_steam_one_click_connect(cx: &mut TestAppContext) {
+    use gpui_kit::component::WindowExt as _;
+
+    setup_with(cx, || {
+        vec![
+            TestStore::signed_in(Runner::Legendary, "EpicPlayer"),
+            TestStore::local_found(Runner::Steam),
+        ]
+    });
+    let _settings_guard = SHARED_SETTINGS_LOCK
+        .write()
+        .unwrap_or_else(|e| e.into_inner());
+    cx.update(|cx| {
+        irori_ui::backend(cx)
+            .settings
+            .update_app(|s| s.steam_local = true);
+    });
+    let options = cx.update(|cx| WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+            None,
+            size(px(1400.), px(900.)),
+            cx,
+        ))),
+        ..Default::default()
+    });
+    let (handle, _view) = cx.update(|cx| {
+        gpui_kit::open_window(options, cx, |window, cx| {
+            cx.new(|cx| AccountsView::new(window, cx))
+        })
+        .expect("window opens")
+    });
+    let mut vcx = VisualTestContext::from_window(handle, cx);
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    vcx.run_until_parked();
+
+    assert!(vcx.debug_bounds("disconnect-legendary").is_some());
+    assert!(vcx.debug_bounds("disconnect-steam").is_some());
+    assert!(vcx.debug_bounds("accounts-disconnect-all").is_some());
+
+    // Clicking Disconnect opens the confirmation dialog.
+    click(&mut vcx, "disconnect-legendary");
+    assert!(
+        vcx.update(|window, cx| window.has_active_dialog(cx)),
+        "clicking Disconnect asks for confirmation"
+    );
+    vcx.update(|window, cx| window.close_dialog(cx));
+    vcx.run_until_parked();
+
+    // Turning steam_local off returns Steam to Available with 1-click Connect.
+    vcx.update(|window, cx| {
+        irori_ui::backend(cx)
+            .settings
+            .update_app(|s| s.steam_local = false);
+        window.refresh();
+        let _ = window.draw(cx);
+    });
+    vcx.run_until_parked();
+    assert!(vcx.debug_bounds("connect-steam").is_some());
+    assert!(vcx.debug_bounds("disconnect-steam").is_none());
+
+    vcx.update(|_, cx| {
+        irori_ui::backend(cx)
+            .settings
+            .update_app(|s| s.steam_local = true);
+    });
+}
+
+#[gpui_kit::test]
+fn stores_page_offers_steam_connect_without_false_connected_badge(cx: &mut TestAppContext) {
+    setup_with(cx, || vec![TestStore::signed_out(Runner::Steam)]);
+    let _settings_guard = SHARED_SETTINGS_LOCK
+        .write()
+        .unwrap_or_else(|e| e.into_inner());
+    cx.update(|cx| {
+        irori_ui::backend(cx)
+            .settings
+            .update_app(|s| s.steam_local = false);
+    });
+    let options = cx.update(|cx| WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+            None,
+            size(px(1200.), px(900.)),
+            cx,
+        ))),
+        ..Default::default()
+    });
+    let (handle, _view) = cx.update(|cx| {
+        gpui_kit::open_window(options, cx, |window, cx| {
+            cx.new(|cx| crate::StoresView::new(window, cx))
+        })
+        .expect("window opens")
+    });
+    let mut vcx = VisualTestContext::from_window(handle, cx);
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    vcx.run_until_parked();
+
+    assert!(
+        vcx.debug_bounds("store-connected-steam").is_none(),
+        "disconnected Steam must not show a false Connected badge"
+    );
+    assert!(
+        vcx.debug_bounds("connect-steam").is_some(),
+        "Stores page offers 1-click Connect for disconnected Steam"
+    );
+    assert!(
+        vcx.debug_bounds("store-open-steam").is_some(),
+        "Stores page keeps storefront access on disconnected store tiles"
+    );
+
+    vcx.update(|_, cx| {
+        irori_ui::backend(cx)
+            .settings
+            .update_app(|s| s.steam_local = true);
+    });
+}
+
+#[gpui_kit::test]
+fn onboarding_step2_keeps_footer_visible_on_compact_window(cx: &mut TestAppContext) {
+    setup_with(cx, || {
+        vec![
+            TestStore::signed_out(Runner::Steam),
+            TestStore::signed_out(Runner::Legendary),
+            TestStore::signed_out(Runner::Gog),
+            TestStore::signed_out(Runner::Nile),
+            TestStore::signed_out(Runner::Zoom),
+            TestStore::signed_out(Runner::Itch),
+            TestStore::signed_out(Runner::Xbox),
+        ]
+    });
+
+    // Non-maximized compact window height (640 px) with Heroic row shown:
+    // Skip / Back / Continue must remain inside the viewport without scrolling.
+    let compact_opts = cx.update(|cx| WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+            None,
+            size(px(1000.), px(640.)),
+            cx,
+        ))),
+        ..Default::default()
+    });
+    let (handle, _view) = cx.update(|cx| {
+        gpui_kit::open_window(compact_opts, cx, |window, cx| {
+            cx.new(|cx| OnboardingView::with_heroic(true, window, cx))
+        })
+        .expect("window opens")
+    });
+    let mut vcx = VisualTestContext::from_window(handle, cx);
+    vcx.run_until_parked();
+
+    click(&mut vcx, "onboarding-next");
+    let skip = vcx.debug_bounds("onboarding-skip").expect("skip button");
+    let back = vcx.debug_bounds("onboarding-back").expect("back button");
+    let next = vcx.debug_bounds("onboarding-next").expect("next button");
+    assert!(
+        skip.bottom() <= px(640.) && back.bottom() <= px(640.) && next.bottom() <= px(640.),
+        "onboarding footer must stay visible without scrolling on compact window: skip={skip:?}, back={back:?}, next={next:?}"
+    );
+
+    // Tall / maximized window height (1200 px): footer sits right below the card.
+    vcx.simulate_resize(size(px(1400.), px(1200.)));
+    vcx.run_until_parked();
+    let card = vcx
+        .debug_bounds("onboarding-card")
+        .expect("onboarding card");
+    let next_tall = vcx.debug_bounds("onboarding-next").expect("next button");
+    assert!(
+        next_tall.top() >= card.bottom() && next_tall.top() - card.bottom() < px(64.),
+        "on tall windows, footer stays close below the card: card={card:?}, next={next_tall:?}"
+    );
+
+    // Step 2 store tiles sit in a 2-column grid (Epic and GOG share the same row).
+    let epic = vcx
+        .debug_bounds("login-legendary")
+        .expect("Epic login button");
+    let gog = vcx.debug_bounds("login-gog").expect("GOG login button");
+    assert_eq!(
+        epic.top(),
+        gog.top(),
+        "Epic and GOG sit side by side in the 2-column grid"
+    );
+
+    // Clicking the named stepper jumps directly to Step 4 (Done).
+    click(&mut vcx, "onboarding-step-3");
+    assert!(vcx.debug_bounds("onboarding-take-tour").is_some());
+    assert!(vcx.debug_bounds("onboarding-getting-started").is_some());
+}
+
+#[gpui_kit::test]
+fn steam_library_dialog_offers_installed_only_when_steam_local_is_off(cx: &mut TestAppContext) {
+    use irori_core::{AppSettings, EventBus};
+
+    let dir = tempfile::tempdir().expect("temp dir").keep();
+    let steam = dir.join("Steam");
+    std::fs::create_dir_all(steam.join("steamapps")).expect("mkdir");
+    let data = steam.join("irori");
+    std::fs::create_dir_all(data.join("cache")).expect("mkdir");
+    let app = Arc::new(AppSettings::default());
+    let dead = "http://127.0.0.1:9".to_string();
+    let store = irori_steam::SteamStore::with_layout(
+        EventBus::new(),
+        Arc::new(move || app.clone()),
+        steam,
+        &data,
+        irori_steam_api::Endpoints {
+            api: dead.clone(),
+            store: dead.clone(),
+            login: dead.clone(),
+            assets: dead,
+        },
+    );
+    let registered: DynStore = store.clone();
+    setup_with(cx, move || vec![registered]);
+    let _settings_guard = SHARED_SETTINGS_LOCK
+        .write()
+        .unwrap_or_else(|e| e.into_inner());
+    cx.update(|cx| {
+        // Skip the 250ms dialog SlideDown entrance animation so simulating a
+        // click on a slow runner never misses the card mid-slide.
+        cx.set_reduce_motion(true);
+        crate::install_steam_library_store(store.clone(), cx);
+        irori_ui::backend(cx)
+            .settings
+            .update_app(|s| s.steam_local = false);
+    });
+    let (handle, _view) = cx.update(|cx| {
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                Default::default(),
+                size(px(1200.), px(900.)),
+            ))),
+            ..WindowOptions::default()
+        };
+        gpui_kit::open_window(options, cx, |window, cx| {
+            cx.new(|cx| OnboardingView::with_heroic(false, window, cx))
+        })
+        .expect("window opens")
+    });
+    let mut vcx = VisualTestContext::from_window(handle, cx);
+    vcx.run_until_parked();
+
+    click(&mut vcx, "onboarding-next");
+    click(&mut vcx, "onboarding-steam-connect");
+
+    let footer = vcx
+        .debug_bounds("steam-library-dialog-footer")
+        .expect("dialog footer rendered");
+    let cancel = vcx
+        .debug_bounds("steam-library-dialog-cancel")
+        .expect("cancel button rendered");
+    let confirm = vcx
+        .debug_bounds("steam-library-dialog-confirm")
+        .expect("primary confirm button rendered");
+    assert!(
+        cancel.left() >= footer.left()
+            && confirm.right() <= footer.right()
+            && cancel.top() == confirm.top(),
+        "footer has a single clean row of 2 buttons: footer={footer:?}, cancel={cancel:?}, confirm={confirm:?}"
+    );
+    assert!(
+        vcx.debug_bounds("steam-library-dialog-warning").is_some(),
+        "remote debugging warning renders when Read full library once is selected"
+    );
+    assert!(
+        vcx.debug_bounds("steam-library-dialog-installed-only")
+            .is_some(),
+        "Installed games only radio card renders when steam_local is off"
+    );
+
+    // Selecting Installed games only hides the remote-debugging warning.
+    click(&mut vcx, "steam-library-dialog-installed-only");
+    assert!(
+        vcx.debug_bounds("steam-library-dialog-warning").is_none(),
+        "remote debugging warning hides when Installed games only is selected"
+    );
+
+    vcx.update(|_, cx| {
+        irori_ui::backend(cx)
+            .settings
+            .update_app(|s| s.steam_local = true);
+    });
+}
+
+#[gpui_kit::test]
+fn stores_capsule_tabs_share_compact_header_row_with_actions(cx: &mut TestAppContext) {
+    setup_with(cx, || vec![TestStore::signed_in(Runner::Gog, "Edward")]);
+    let _settings_guard = write_settings_lock();
+    let options = cx.update(|cx| WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+            None,
+            size(px(1200.), px(900.)),
+            cx,
+        ))),
+        ..Default::default()
+    });
+    let (handle, _view) = cx.update(|cx| {
+        gpui_kit::open_window(options, cx, |window, cx| {
+            cx.new(|cx| crate::StoresView::new(window, cx))
+        })
+        .expect("window opens")
+    });
+    let mut vcx = VisualTestContext::from_window(handle, cx);
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    vcx.run_until_parked();
+
+    let tabs = vcx
+        .debug_bounds("stores-tabs")
+        .expect("capsule tabs bar renders");
+    let actions = vcx
+        .debug_bounds("stores-header-actions")
+        .expect("connected Stores actions render");
+    assert!(vcx.debug_bounds("stores-tab-stores").is_some());
+    assert!(vcx.debug_bounds("stores-tab-deals").is_some());
+    assert!(vcx.debug_bounds("stores-tab-news").is_some());
+    assert!(vcx.debug_bounds("stores-tab-recomp").is_some());
+    assert!(vcx.debug_bounds("accounts-summary").is_some());
+    assert!(vcx.debug_bounds("accounts-sync-all").is_some());
+    assert!(
+        actions.left() >= tabs.right()
+            && actions.top() < tabs.bottom()
+            && tabs.top() < actions.bottom(),
+        "capsule tabs and Stores actions share one compact header row: tabs={tabs:?}, actions={actions:?}"
+    );
+
+    click(&mut vcx, "stores-tab-news");
+    assert!(vcx.debug_bounds("stores-tabs").is_some());
+    assert!(
+        vcx.debug_bounds("accounts-summary").is_none(),
+        "Stores summary hides on News tab"
+    );
+    assert!(
+        vcx.debug_bounds("accounts-sync-all").is_none(),
+        "Sync all hides on News tab"
+    );
+
+    click(&mut vcx, "stores-tab-stores");
+    assert!(vcx.debug_bounds("accounts-summary").is_some());
+    assert!(vcx.debug_bounds("accounts-sync-all").is_some());
+}
+
+#[gpui_kit::test]
+fn stores_open_store_opens_default_browser_without_duplicate_button(cx: &mut TestAppContext) {
+    setup_with(cx, || {
+        vec![
+            TestStore::signed_in(Runner::Legendary, "EpicUser"),
+            TestStore::signed_in(Runner::Gog, "GogUser"),
+            TestStore::local_found(Runner::Steam),
+        ]
+    });
+    let _settings_guard = write_settings_lock();
+    let options = cx.update(|cx| WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+            None,
+            size(px(1400.), px(900.)),
+            cx,
+        ))),
+        ..Default::default()
+    });
+    let (handle, _view) = cx.update(|cx| {
+        gpui_kit::open_window(options, cx, |window, cx| {
+            cx.new(|cx| AccountsView::new(window, cx))
+        })
+        .expect("window opens")
+    });
+    let mut vcx = VisualTestContext::from_window(handle, cx);
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    vcx.run_until_parked();
+
+    click(&mut vcx, "store-open-legendary");
+    assert_eq!(
+        vcx.opened_url().as_deref(),
+        Some("https://store.epicgames.com/"),
+        "clicking Open store on Epic opens the default browser"
+    );
+
+    click(&mut vcx, "store-open-gog");
+    assert_eq!(
+        vcx.opened_url().as_deref(),
+        Some("https://www.gog.com/"),
+        "clicking Open store on GOG opens the default browser"
+    );
+
+    vcx.update(|_, cx| {
+        let stores = crate::store_window_stores(cx);
+        assert!(stores.contains(&Runner::Legendary));
+        assert!(stores.contains(&Runner::Gog));
+        assert!(stores.contains(&Runner::Steam));
+        crate::open_store_in_browser(Runner::Steam, cx);
+    });
+    assert_eq!(
+        vcx.opened_url().as_deref(),
+        Some("https://store.steampowered.com/"),
+        "palette open_store_in_browser opens Steam in the default browser"
+    );
+}
+
+#[gpui_kit::test]
+fn deals_free_claim_and_store_deals_open_default_browser(cx: &mut TestAppContext) {
+    use irori_extras::discounts::{CatalogPrice, CatalogProduct, DealStore, FreeGame, FreeStore};
+
+    setup_with(cx, || {
+        vec![
+            TestStore::signed_in(Runner::Legendary, "EpicUser"),
+            TestStore::signed_in(Runner::Gog, "GogUser"),
+        ]
+    });
+    let _settings_guard = write_settings_lock();
+    cx.update(|cx| {
+        crate::deals::seed_deals_cache_for_test(
+            vec![FreeGame {
+                id: "epic-free".into(),
+                title: "Bread and Fred".into(),
+                store: FreeStore::Epic,
+                image_url: None,
+                claim_url: "https://store.epicgames.com/en-US/p/bread-and-fred".into(),
+                original_price: Some("$14.99".into()),
+                ends_at: None,
+                upcoming: false,
+                steam_app_id: None,
+                from_gamerpower: false,
+            }],
+            vec![CatalogProduct {
+                id: "gog-deal".into(),
+                title: "Hades".into(),
+                store: DealStore::Gog,
+                store_link: "https://www.gog.com/en/game/hades".into(),
+                price: CatalogPrice {
+                    r#final: "$9.99".into(),
+                    base: "$24.99".into(),
+                    discount: "-60%".into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            }],
+            cx,
+        );
+    });
+
+    let options = cx.update(|cx| WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+            None,
+            size(px(1400.), px(900.)),
+            cx,
+        ))),
+        ..Default::default()
+    });
+    let (handle, _view) = cx.update(|cx| {
+        gpui_kit::open_window(options, cx, |window, cx| {
+            cx.new(|cx| crate::deals::DealsSection::new(window, cx))
+        })
+        .expect("window opens")
+    });
+    let mut vcx = VisualTestContext::from_window(handle, cx);
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    vcx.run_until_parked();
+
+    click(&mut vcx, "free-claim-epic-free");
+    assert_eq!(
+        vcx.opened_url().as_deref(),
+        Some("https://store.epicgames.com/en-US/p/bread-and-fred"),
+        "clicking Claim on a connected Epic free game opens the default browser"
+    );
+
+    click(&mut vcx, "deal-grid-art-gog-deal");
+    assert_eq!(
+        vcx.opened_url().as_deref(),
+        Some("https://www.gog.com/en/game/hades"),
+        "clicking a connected GOG deal opens the default browser"
     );
 }

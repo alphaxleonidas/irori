@@ -38,6 +38,7 @@ pub mod ops;
 mod page;
 mod play_with;
 mod playtime_edit;
+mod recomp_setup;
 mod redmod;
 mod save_snapshots;
 mod saves;
@@ -79,6 +80,10 @@ pub use page::{
 };
 pub use play_with::open_play_with_dialog;
 pub use playtime_edit::open_playtime_dialog;
+pub use recomp_setup::{
+    install_recomp_store, intercept_before_launch as before_recomp_launch,
+    resolve_launch_error as resolve_recomp_launch_error,
+};
 pub use redmod::{RedmodPanel, open_redmod_sheet};
 pub use saves::{CloudSavesPanel, CloudSupport, open_cloud_saves_sheet};
 pub use state::PrimaryAction;
@@ -105,6 +110,10 @@ gpui_kit::actions!(
         BackToGame,
         /// Play or pause the game's trailer.
         ToggleTrailer,
+        /// Switch to the next info tab (RB / Page Down).
+        NextInfoTab,
+        /// Switch to the previous info tab (LB / Page Up).
+        PrevInfoTab,
     ]
 );
 
@@ -122,5 +131,7 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("escape", CancelLaunch, ctx),
         KeyBinding::new("ctrl-shift-enter", BackToGame, ctx),
         KeyBinding::new("ctrl-alt-p", ToggleTrailer, ctx),
+        KeyBinding::new("pagedown", NextInfoTab, ctx),
+        KeyBinding::new("pageup", PrevInfoTab, ctx),
     ]);
 }

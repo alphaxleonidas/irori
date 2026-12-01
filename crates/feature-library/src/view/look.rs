@@ -19,8 +19,8 @@ use gpui_kit::{
 };
 use irori_core::LibraryTopSection;
 use irori_core::settings::{
-    CoverCaption, CoverCorners, CoverShape, FocusCoverSize, LibraryBackground, LibraryLayout,
-    ListRowSize, UiPrefs,
+    CoverCaption, CoverCorners, CoverFit, CoverShape, FocusCoverSize, LibraryBackground,
+    LibraryLayout, ListRowSize, UiPrefs,
 };
 use irori_ui::i18n::t;
 use irori_ui::style::{KeyboardFocusable as _, TEXT_CONTRAST, legible};
@@ -281,16 +281,15 @@ fn background_control(ui: &UiPrefs, cx: &App) -> AnyElement {
 }
 
 fn top_section_control(current: LibraryTopSection, cx: &App) -> AnyElement {
-    let items: [(LibraryTopSection, &'static str, &'static str); 4] = [
+    let selected = match current {
+        LibraryTopSection::RecentlyPlayedInstalled => LibraryTopSection::RecentlyPlayed,
+        other => other,
+    };
+    let items: [(LibraryTopSection, &'static str, &'static str); 3] = [
         (
             LibraryTopSection::RecentlyPlayed,
             "look-top-recent",
             "library.look.top_recent",
-        ),
-        (
-            LibraryTopSection::RecentlyPlayedInstalled,
-            "look-top-installed",
-            "library.look.top_installed",
         ),
         (
             LibraryTopSection::Favourites,
@@ -308,7 +307,7 @@ fn top_section_control(current: LibraryTopSection, cx: &App) -> AnyElement {
         .child(control_label(t("library.look.top_of_page"), cx))
         .child(segmented_bar(
             items.into_iter().map(|(value, id, key)| {
-                Segment::new(id, t(key), current == value, move |cx| {
+                Segment::new(id, t(key), selected == value, move |cx| {
                     persist_top_section(cx, value);
                 })
             }),
@@ -434,6 +433,13 @@ fn on_covers_pills(ui: &UiPrefs, include_grid_only: bool, cx: &App) -> AnyElemen
             |cx| persist_ui(cx, |u| u.store_badges_always = !u.store_badges_always),
             cx,
         ));
+        pills.push(toggle_pill(
+            "look-badges-one-store",
+            t("library.look.badges_one_store_short"),
+            ui.store_badges_one_store,
+            |cx| persist_ui(cx, |u| u.store_badges_one_store = !u.store_badges_one_store),
+            cx,
+        ));
     }
     if include_grid_only {
         pills.push(toggle_pill(
@@ -441,6 +447,13 @@ fn on_covers_pills(ui: &UiPrefs, include_grid_only: bool, cx: &App) -> AnyElemen
             t("library.look.compat_badges"),
             ui.cover_compat_badges,
             |cx| persist_ui(cx, |u| u.cover_compat_badges = !u.cover_compat_badges),
+            cx,
+        ));
+        pills.push(toggle_pill(
+            "look-categories",
+            t("library.look.categories"),
+            ui.cover_categories,
+            |cx| persist_ui(cx, |u| u.cover_categories = !u.cover_categories),
             cx,
         ));
     }
@@ -490,7 +503,7 @@ fn build_look_body(
                     "library.look.shape_banner",
                 ),
             ];
-            let covers = vec![
+            let mut covers = vec![
                 v_flex()
                     .debug_selector(|| "look-section-tile-size".into())
                     .gap_1()
@@ -531,8 +544,29 @@ fn build_look_body(
                         cx,
                     ))
                     .into_any_element(),
-                corners_control(ui, cx),
             ];
+            if shape == CoverShape::Portrait {
+                covers.push(
+                    v_flex()
+                        .gap_1()
+                        .child(control_label(t("library.look.fit"), cx))
+                        .child(segmented_bar(
+                            [
+                                (CoverFit::Crop, "look-fit-crop", "library.look.fit_crop"),
+                                (CoverFit::Whole, "look-fit-whole", "library.look.fit_whole"),
+                            ]
+                            .into_iter()
+                            .map(|(value, id, key)| {
+                                Segment::new(id, t(key), ui.cover_fit == value, move |cx| {
+                                    persist_ui(cx, move |u| u.cover_fit = value)
+                                })
+                            }),
+                            cx,
+                        ))
+                        .into_any_element(),
+                );
+            }
+            covers.push(corners_control(ui, cx));
 
             let details = vec![
                 caption_control(ui.cover_caption, false, cx),
@@ -540,16 +574,6 @@ fn build_look_body(
             ];
             let page = vec![
                 top_section_control(top_section, cx),
-                h_flex()
-                    .w_full()
-                    .child(toggle_pill(
-                        "look-greeting",
-                        t("library.look.greeting"),
-                        ui.library_greeting,
-                        |cx| persist_ui(cx, |u| u.library_greeting = !u.library_greeting),
-                        cx,
-                    ))
-                    .into_any_element(),
                 background_control(ui, cx),
             ];
 
@@ -578,6 +602,17 @@ fn build_look_body(
                     "library.look.focus_large",
                 ),
             ];
+            let focus_columns = ui.library_focus_columns.min(3);
+            let col_options: [(u32, &'static str, SharedString); 4] = [
+                (
+                    0,
+                    "look-focus-cols-auto",
+                    t("library.look.focus_columns_auto"),
+                ),
+                (1, "look-focus-cols-1", SharedString::from("1")),
+                (2, "look-focus-cols-2", SharedString::from("2")),
+                (3, "look-focus-cols-3", SharedString::from("3")),
+            ];
             let covers = vec![
                 v_flex()
                     .debug_selector(|| "look-section-focus-size".into())
@@ -589,6 +624,23 @@ fn build_look_body(
                             Segment::new(id, t(key), focus_size == value, move |cx| {
                                 view.update(cx, |this, cx| this.set_focus_cover_size(value, cx))
                                     .ok();
+                            })
+                        }),
+                        cx,
+                    ))
+                    .into_any_element(),
+                v_flex()
+                    .debug_selector(|| "look-section-focus-columns".into())
+                    .gap_1()
+                    .child(control_label(t("library.look.focus_columns"), cx))
+                    .child(segmented_bar(
+                        col_options.into_iter().map(|(value, id, label)| {
+                            let view = view.clone();
+                            Segment::new(id, label, focus_columns == value, move |cx| {
+                                view.update(cx, |this, cx| {
+                                    this.set_focus_columns(value as usize, cx)
+                                })
+                                .ok();
                             })
                         }),
                         cx,
@@ -738,16 +790,6 @@ fn build_look_body(
                     t("library.look.section.page"),
                     [
                         top_section_control(top_section, cx),
-                        h_flex()
-                            .w_full()
-                            .child(toggle_pill(
-                                "look-greeting",
-                                t("library.look.greeting"),
-                                ui.library_greeting,
-                                |cx| persist_ui(cx, |u| u.library_greeting = !u.library_greeting),
-                                cx,
-                            ))
-                            .into_any_element(),
                         background_control(ui, cx),
                     ],
                     cx,

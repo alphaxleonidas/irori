@@ -4,7 +4,7 @@
 //! started, and what the empty library found on this computer.
 //!
 //! The shell owns routing and mounts these views for [`irori_ui::Route::Downloads`],
-//! [`irori_ui::Route::WineManager`], [`irori_ui::Route::Accounts`] and
+//! [`irori_ui::Route::WineManager`], [`irori_ui::Route::Emulators`] and
 //! [`irori_ui::Route::Stores`]. It shows [`OnboardingView`] instead of the
 //! library while [`should_show_onboarding`] is true, and removes it on
 //! [`OnboardingEvent::Finished`]. Call [`init`] once at startup to register
@@ -21,7 +21,9 @@ mod i18n;
 mod launcher_wine;
 mod launchers;
 mod login;
+mod news;
 mod onboarding;
+mod recomps;
 mod steam_library;
 mod store_window;
 mod stores;
@@ -43,11 +45,13 @@ mod xbox {
     pub fn open_offline_play_dialog(_window: &mut Window, _cx: &mut App) {}
 }
 
-pub use accounts::AccountsView;
+#[cfg(test)]
+pub(crate) use accounts::AccountsView;
 pub use deals::set_deals_shown;
 pub use downloads::{
     DownloadCommand, DownloadsBadge, DownloadsPanel, DownloadsPill, DownloadsView,
-    download_command_keywords, download_commands, keep_on, run_download_command,
+    download_command_keywords, download_commands, keep_on, open_add_download_dialog,
+    run_download_command,
 };
 pub use emulators::{
     EmulatorsView, InstallTarget, OpenableEngine, choice_name, open_custom_engine_dialog,
@@ -63,17 +67,19 @@ pub use launchers::{
     install_launchers_store, known_launchers, launcher_shortcut, open_launcher, wine_launchers,
 };
 pub use login::{open_account_login_dialog, open_login_dialog};
+pub use news::set_news_shown;
 pub use onboarding::found::{FoundSourcesView, found_sources_view};
-pub use onboarding::hub::open_getting_started;
+pub use onboarding::hub::{GettingStartedBadge, open_getting_started};
 pub use onboarding::{
     OnboardingEvent, OnboardingView, mark_onboarding_done, should_show_onboarding,
 };
+pub use recomps::install_recomp_store;
 pub use steam_library::{
     dismiss_steam_client_library_hint, install_steam_library_store, open_steam_library_dialog,
     steam_client_library_state, suggest_steam_client_library,
 };
 pub use store_window::{open_store_window, store_window_stores};
-pub use stores::StoresView;
+pub use stores::{StoresView, open_store_in_browser, request_stores_tab};
 pub use wine::WineManagerView;
 #[cfg(target_os = "linux")]
 pub use xbox::install_xbox_store;
@@ -81,10 +87,32 @@ pub use xbox::{open_offline_play_dialog, xbox_offline_available};
 
 pub use i18n::CATALOGS;
 
-/// Register this crate's translations (`manage.` keys). Idempotent; the
-/// views also call it on construction.
-pub fn init(_cx: &mut gpui_kit::App) {
+gpui_kit::actions!(
+    manage,
+    [
+        /// Paste a link or magnet URI from the clipboard into the Add download dialog.
+        PasteDownloadLink,
+    ]
+);
+
+pub(crate) const DOWNLOADS_CONTEXT: &str = "Downloads";
+
+struct KeysBound;
+impl gpui_kit::Global for KeysBound {}
+
+/// Register this crate's translations (`manage.` keys) and key bindings.
+/// Idempotent; the views also call it on construction.
+pub fn init(cx: &mut gpui_kit::App) {
     i18n::register();
+    if cx.has_global::<KeysBound>() {
+        return;
+    }
+    cx.set_global(KeysBound);
+    cx.bind_keys([
+        gpui_kit::KeyBinding::new("ctrl-v", PasteDownloadLink, Some(DOWNLOADS_CONTEXT)),
+        #[cfg(target_os = "macos")]
+        gpui_kit::KeyBinding::new("cmd-v", PasteDownloadLink, Some(DOWNLOADS_CONTEXT)),
+    ]);
 }
 
 #[cfg(test)]

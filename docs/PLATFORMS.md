@@ -431,7 +431,7 @@ protontricks only knows Steam app IDs, so games Irori runs itself keep using win
 
 Each configuration root has one running Irori instance, protected by an OS file
 lock. Subsequent invocations forward arguments over authenticated loopback IPC.
-The tray uses the desktop's native integration. With "Minimize when a game starts" and
+The tray uses the desktop's native integration. On Linux, Irori shows its own logo in the tray by default, and Settings → General → Window & tray lets you switch to the desktop icon theme's generic games icon (`applications-games`, or `applications-games-symbolic` with Dark tray icon enabled). With "Minimize when a game starts" and
 "Close to tray" both on and a tray icon running (not in Steam's Game Mode), a game
 starting closes the window to the tray instead of minimizing it, and the window opens
 again where it was once the games it closed for have ended, unless the user opened it
@@ -902,9 +902,13 @@ overlay shows it. The limit row shows only while MangoHud is the session's limit
 it. A `MANGOHUD_CONFIG` variable without `read_cfg` keeps MangoHud from reading any file: then the
 limit and the hidden start go into that variable and can't change during play, and the overlay offers
 no MangoHud rows. In a sandboxed game or Flatpak emulator both the session file's folder and the
-presets folder are bound read-only. Games Steam starts aren't covered by the Big Picture overlay,
-but Steam games launched with Irori's copyable Launch Options (`MANGOHUD_CONFIGFILE` and
-`MANGOHUD_PRESETSFILE`) reload edits and cycle Irori's presets live.
+presets folder are bound read-only. Outside gamescope and Flatpak emulators, Linux launches wrap
+both native and Wine/Proton games with `mangohud --dlsym` by default when the `mangohud` binary is
+installed (covering OpenGL alongside Vulkan, DXVK and VKD3D), falling back to `MANGOHUD=1` when only
+the Vulkan implicit layer is present or when a game opts out of the OpenGL wrapper in its Appearance
+tab. Games Steam starts aren't covered by the Big Picture overlay,
+but Steam games launched with Irori's copyable Launch Options (`MANGOHUD_CONFIGFILE`,
+`MANGOHUD_PRESETSFILE`, and `mangohud --dlsym %command%`) reload edits and cycle Irori's presets live.
 
 ### Mods
 
@@ -997,15 +1001,16 @@ Cleanups delete only what the rebuilt report offers at that moment, each item th
 | Download leftovers | `.irori-part` files in installed games with no download queued, folders in the games folder holding only an unfinished install (none while any download is queued), launcher installers in the Launchers cache | Folders without partial files, anything outside the games folder |
 | Unused Wine prefixes | Prefixes (`system.reg`, or `pfx/system.reg` for Proton) in the prefix folder that no installed game, no launcher setup and the defaults' prefix use | Custom prefixes elsewhere, the prefix folder itself; none is chosen until the user ticks it |
 | Old Wine and Proton builds | Builds Irori downloaded that no installed game, the defaults or a launcher uses, removed through the Wine manager's own removal; the newest of each kind stays | System Wine, Steam's Proton, Lutris and Bottles builds, CrossOver |
-| Art thumbnails | `<cache>/images/thumbs` | Downloaded originals |
+| Artwork and store caches | `<cache>/images/thumbs` (resized thumbnails), `<cache>/images/orig` (downloaded covers, backdrops, and logos), and `<cache>/stores` (store catalogs, sparing `launchers/installers`); clearing originals or store catalogs refreshes library metadata | Installed games, connected accounts, saves, settings, and launcher installers |
 | Logs | Everything under the logs folder except the current `irori.log` | On Windows a log a running game holds open is skipped and goes next time |
 
 ### Displays
 
-Settings › System info (`irori://settings/system`) lists every display: its name, the
-mode it runs in, the modes it offers and whether HDR is on, and "Copy" adds the same as
-text. Nothing is asked with privileges, and tools run with a 5-second timeout on the
-backend, never the interface thread; the answer is kept until Refresh.
+Settings › About & System (`irori://settings/about`, with `irori://settings/system` as an
+alias) lists every display: its name, the mode it runs in, the modes it offers and whether
+HDR is on, and "Copy system info" adds the same as text. Nothing is asked with privileges,
+and tools run with a 5-second timeout on the backend, never the interface thread; the
+answer is kept until Refresh.
 
 | System | Where it comes from | What stays unknown |
 | --- | --- | --- |
@@ -1043,13 +1048,13 @@ Factors outside 0.5 to 3 are ignored. Big Picture's own size multiplies on top.
 
 ### New versions of Irori
 
-Irori checks for its own new versions automatically only where nothing else updates it.
-It works out how it was installed when it starts:
+Irori checks for its own new versions once a day while online (when `iroriCheckForAppUpdates` is enabled) except for Nix, source builds, and packager builds that set `IRORI_UPDATE_EXPLANATION`. It works out how it was installed when it starts:
 
 | Install | Recognised by | Irori |
 | --- | --- | --- |
-| Flatpak (Flathub or the bundle) | `FLATPAK_ID` or `/.flatpak-info` | Never checks automatically or pops up notices; Settings › About offers `flatpak update app.irori.Irori` and a manual "Check now" |
-| apt, dnf (Irori's repository or Fedora COPR), pacman (Irori's repository or the AUR) | the program lives under `/usr` (not `/usr/local`), package manager detected from `/etc/os-release` or `/usr/bin` | Never checks automatically or pops up notices; Settings › About offers the detected `pacman`/`apt`/`dnf` update command and a manual "Check now" |
+| Flatpak with remote (such as Flathub) | `FLATPAK_ID` or `/.flatpak-info` and an HTTP(S) origin remote | Checks daily and announces updates; offers `flatpak update app.irori.Irori` (and one-click "Update in terminal" when a host terminal is available) |
+| Standalone Flatpak bundle (no remote URL) | `FLATPAK_ID` or `/.flatpak-info` whose `*-origin` remote has no HTTP(S) URL | Checks daily and announces updates; links directly to the release page instead of suggesting `flatpak update` |
+| apt, dnf (Irori's repository or Fedora COPR), zypper, pacman (Irori's repository or the AUR) | the program lives under `/usr` (not `/usr/local`), package manager detected from `/etc/os-release` or `/usr/bin` | Checks daily and announces updates; offers one-click "Update in terminal" (with `pacman`/`apt`/`dnf`/`zypper`) alongside the copyable command |
 | Nix | the program lives under `/nix/store` | Never checks |
 | Built from source | the program lives in a Cargo `target` folder | Never checks |
 | Any build with `IRORI_UPDATE_EXPLANATION` | the variable, at build or run time | Never checks; Settings › About shows its text |

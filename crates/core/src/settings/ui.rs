@@ -2,7 +2,6 @@ use serde::{Deserialize, Serialize};
 
 #[cfg(doc)]
 use super::AppSettings;
-use super::ShownStores;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -280,8 +279,6 @@ pub struct UiPrefs {
     pub window_y: Option<f32>,
     /// The UUID of the display the main window was on ("" = unknown).
     pub window_display: String,
-    /// Stores the library, accounts and store pages show.
-    pub stores: ShownStores,
     /// Open Big Picture at startup in Steam's Game Mode or Big Picture.
     pub big_picture_in_game_mode: bool,
     /// Size of Big Picture's interface in percent, for TVs.
@@ -340,13 +337,6 @@ pub struct UiPrefs {
     /// `None` inherits `coverCaption` from the Grid.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub library_focus_cover_caption: Option<CoverCaption>,
-    /// Show a time-of-day greeting in the library header (`libraryGreeting`,
-    /// on unless turned off).
-    pub library_greeting: bool,
-    /// Custom display name for the library greeting (`greetingName`); `None`
-    /// derives a first name from the OS user name.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub greeting_name: Option<String>,
     /// The library switches to Focus when the window grows wide enough for
     /// its page beside the covers, and to the grid when it shrinks below
     /// that (`libraryAutoLayout`, off unless turned on).
@@ -379,6 +369,46 @@ pub struct UiPrefs {
     pub library_list_columns: ListColumns,
     /// Row height in the library's List view (`libraryListRowSize`).
     pub library_list_row_size: ListRowSize,
+    /// Persisted layout, sort, and quick-filter preferences for `Stores -> Recomp`.
+    pub recomps: RecompStorePrefs,
+}
+
+/// Card layout mode for `Stores -> Recomp`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecompLayout {
+    Wide,
+    List,
+    /// Last, so any layout added by a newer Irori falls back to the portrait grid.
+    #[default]
+    #[serde(other)]
+    Grid,
+}
+
+/// Sort order for `Stores -> Recomp`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecompSortPref {
+    Downloads,
+    Rating,
+    Updated,
+    Alpha,
+    /// Last, so any sort added by a newer Irori falls back to Popular.
+    #[default]
+    #[serde(other)]
+    Popular,
+}
+
+/// Persisted view and filter defaults for `Stores -> Recomp` (`ui.recomps`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct RecompStorePrefs {
+    pub layout: RecompLayout,
+    pub sort: RecompSortPref,
+    pub native_only: bool,
+    pub hide_installed: bool,
+    pub consoles_only: bool,
+    pub steam_deck_only: bool,
 }
 
 /// Row height in the library's List view (`libraryListRowSize`).
@@ -485,7 +515,6 @@ impl Default for UiPrefs {
             window_x: None,
             window_y: None,
             window_display: String::new(),
-            stores: ShownStores::default(),
             big_picture_in_game_mode: true,
             big_picture_scale: 100,
             big_picture_layout: String::new(),
@@ -511,8 +540,6 @@ impl Default for UiPrefs {
             library_focus_columns: 0,
             library_focus_cover_size: FocusCoverSize::Medium,
             library_focus_cover_caption: None,
-            library_greeting: true,
-            greeting_name: None,
             library_auto_layout: false,
             library_open_details_on_select: true,
             store_badges_always: false,
@@ -523,6 +550,7 @@ impl Default for UiPrefs {
             hidden_detail_rows: Vec::new(),
             library_list_columns: ListColumns::default(),
             library_list_row_size: ListRowSize::Medium,
+            recomps: RecompStorePrefs::default(),
         }
     }
 }

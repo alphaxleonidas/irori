@@ -1,8 +1,8 @@
 use std::time::Duration;
 
+use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::input::TextareaState;
 use gpui_kit::component::notification::Notification;
-use gpui_kit::component::{ActiveTheme as _, WindowExt as _};
 use gpui_kit::{AppContext as _, Context, Focusable as _, PathPromptOptions, Task, Window};
 use irori_ui::backend;
 use irori_ui::i18n::{t, t_args};
@@ -42,11 +42,52 @@ impl SettingsForm {
         cx: &mut Context<Self>,
     ) {
         let b = backend(cx);
+        if path == "steamGridDbApiKey"
+            && matches!(self.target, FormTarget::App | FormTarget::Defaults)
+        {
+            let key = value
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let task = irori_ui::run(cx, async move { b.set_steamgrid_api_key(key).await });
+            cx.spawn_in(window, async move |this, cx| {
+                let res = task.await;
+                let _ = this.update_in(cx, |this, window, cx| {
+                    if let Err(e) = res {
+                        window.push_notification(
+                            Notification::error(format!("{e:#}"))
+                                .title(t("settings.error.save_setting")),
+                            cx,
+                        );
+                    }
+                    this.reload(window, cx);
+                });
+            })
+            .detach();
+            return;
+        }
         let result = match &self.target {
             FormTarget::App | FormTarget::Defaults => {
+                let clearing_motion = path == "iroriUi.reduceMotion" && value == Value::Bool(false);
+                let clearing_start_maximized =
+                    path == "iroriUi.startMaximized" && value == Value::Bool(false);
                 let mut result = Ok(());
                 b.settings.update_app(|s| match with_path(s, path, value) {
-                    Ok(next) => *s = next,
+                    Ok(mut next) => {
+                        if clearing_motion {
+                            // Also clear the legacy Heroic animation flag so Reduce motion
+                            // cannot stay pinned on after being turned off.
+                            next.disable_animations = false;
+                        }
+                        if clearing_start_maximized {
+                            // Clear the remembered maximized flag too so turning off
+                            // "Start maximized" opens windowed on the next launch even
+                            // if the user quits without unmaximizing first.
+                            next.ui.window_maximized = false;
+                        }
+                        *s = next;
+                    }
                     Err(e) => result = Err(e),
                 });
                 if result.is_ok() && path.starts_with("iroriUi.") {
@@ -116,8 +157,13 @@ impl SettingsForm {
         let (Some(spec), Some(input)) = (registry::find(path), self.texts.get(path)) else {
             return;
         };
-        let FieldKind::Text(kind) = spec.kind else {
-            return;
+        let kind = match spec.kind {
+            FieldKind::Text(kind) => kind,
+            FieldKind::Custom(CustomKind::DownloadSpeed) => TextKind::Number {
+                min: 0,
+                max: 10_000_000,
+            },
+            _ => return,
         };
         let text = input.read(cx).value().to_string();
         if kind == TextKind::Secret && text.trim().is_empty() {
@@ -239,26 +285,6 @@ impl SettingsForm {
         });
         self.slider_writes.insert(path, task);
         cx.notify();
-    }
-
-    /// Use the theme called `name`. A theme for the other colour mode than
-    /// the one showing switches the mode too, so picking it always shows it.
-    /// Going back to the desktop's theme lets go of the mode, which it decides.
-    pub(super) fn pick_theme(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
-        if name.is_empty() && irori_ui::theme::followed_desktop(cx).is_some() {
-            self.write("iroriUi.theme", Value::from("system"), window, cx);
-        } else if let Some(dark) = irori_ui::theme::is_dark_theme(name, cx)
-            && dark != cx.theme().mode.is_dark()
-        {
-            let mode = if dark { "dark" } else { "light" };
-            self.write("iroriUi.theme", Value::from(mode), window, cx);
-        }
-        self.write(
-            "iroriUi.themeName",
-            Value::String(name.to_string()),
-            window,
-            cx,
-        );
     }
 
     pub(super) fn rows(&self, path: &str) -> Vec<(String, String)> {

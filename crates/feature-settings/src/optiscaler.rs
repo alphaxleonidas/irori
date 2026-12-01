@@ -1,10 +1,11 @@
 //! OptiScaler for one game, in the game's Performance section below In-game
-//! stats: inherits global defaults from Settings -> Game defaults ->
-//! Performance, lets the user override release channel (Stable or Nightly), GPU
-//! driver mode (Mesa Auto with FakeNVAPI or NVIDIA), proxy file name,
-//! OptiPatcher, and menu shortcut key per game, inspect or choose the game
-//! executable and folder, install (asking first when the game has anticheat or
-//! when a proxy file already exists), toggle on or off, update, and remove.
+//! stats: auto-detects the host GPU driver mode (NVIDIA or Mesa Auto with
+//! FakeNVAPI) when no default is saved, lets the user configure release channel
+//! (Stable or Nightly), GPU driver mode, proxy file name, OptiPatcher, and
+//! menu shortcut key (with a one-click option to apply that shortcut across
+//! installed games), inspect or choose the game executable and folder, install
+//! (asking first when the game has anticheat or when a proxy file already
+//! exists), toggle on or off, update, and remove.
 
 use std::path::{Path, PathBuf};
 
@@ -64,7 +65,6 @@ enum Busy {
 /// [`LanguageStamp`] reports a language change.
 struct Labels {
     label: SharedString,
-    help: SharedString,
     unsupported: SharedString,
     checking: SharedString,
     install: SharedString,
@@ -94,13 +94,14 @@ struct Labels {
     open_folder: SharedString,
     shortcut_label: SharedString,
     shortcut_help: SharedString,
+    shortcut_apply_all: SharedString,
+    shortcut_apply_all_tip: SharedString,
 }
 
 impl Labels {
     fn load() -> Self {
         Self {
             label: t("settings.optiscaler.label"),
-            help: t("settings.optiscaler.help"),
             unsupported: t("settings.optiscaler.unsupported"),
             checking: t("settings.optiscaler.checking"),
             install: t("settings.optiscaler.install"),
@@ -130,6 +131,8 @@ impl Labels {
             open_folder: t("settings.optiscaler.open_folder"),
             shortcut_label: t("settings.optiscaler.shortcut.label"),
             shortcut_help: t("settings.optiscaler.shortcut.help"),
+            shortcut_apply_all: t("settings.optiscaler.shortcut.apply_all"),
+            shortcut_apply_all_tip: t("settings.optiscaler.defaults.shortcut_help"),
         }
     }
 }
@@ -200,6 +203,30 @@ fn proxy_items() -> Vec<ChoiceItem> {
             ChoiceItem::new(name.clone(), name)
         })
         .collect()
+}
+
+/// Summary text under the not-installed OptiScaler row, interpolating the
+/// active menu shortcut key so it never contradicts `Menu shortcut key`.
+pub(crate) fn not_installed_help(
+    status: &OptiscalerStatus,
+    config: &OptiscalerConfig,
+    global_shortcut: Option<&str>,
+) -> String {
+    let shortcut = config
+        .shortcut_key
+        .as_deref()
+        .or(global_shortcut)
+        .unwrap_or("");
+    let key_name = vk_display_name(shortcut);
+    let mut help = t_args("settings.optiscaler.help", &[("key", key_name.as_ref())]).to_string();
+    if let Some(error) = &status.catalog_error {
+        help.push('\n');
+        help.push_str(&t_args(
+            "settings.optiscaler.catalog_failed",
+            &[("error", error)],
+        ));
+    }
+    help
 }
 
 /// Summary text under the installed OptiScaler row.
@@ -331,11 +358,26 @@ pub(crate) struct OptiscalerPanel {
 
 impl EventEmitter<GraphicsModsChanged> for OptiscalerPanel {}
 
+fn resolve_default_config(defaults: &irori_core::OptiscalerDefaults) -> OptiscalerConfig {
+    let mut cfg = OptiscalerConfig::from_defaults(defaults);
+    if defaults.gpu_driver.trim().is_empty()
+        && cfg!(target_os = "linux")
+        && irori_runtime::hud::hardware_linux::cached_linux_hud_env().is_some_and(|env| {
+            env.gpus
+                .iter()
+                .any(|g| g.vendor_id.eq_ignore_ascii_case("10de"))
+        })
+    {
+        cfg.gpu_driver = GpuDriverMode::Nvidia;
+    }
+    cfg
+}
+
 impl OptiscalerPanel {
     pub(crate) fn new(id: GameId, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let labels = Labels::load();
         let defaults = backend(cx).settings.app().game.optiscaler.clone();
-        let global_config = OptiscalerConfig::from_defaults(&defaults);
+        let global_config = resolve_default_config(&defaults);
         let global_shortcut = default_shortcut_from(&defaults);
         let config = global_config.clone();
 
@@ -461,7 +503,7 @@ impl OptiscalerPanel {
 
     fn sync_global_defaults(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let defaults = backend(cx).settings.app().game.optiscaler.clone();
-        let next_global = OptiscalerConfig::from_defaults(&defaults);
+        let next_global = resolve_default_config(&defaults);
         let next_shortcut = default_shortcut_from(&defaults);
         if self.global_config == next_global && self.global_shortcut == next_shortcut {
             return;
@@ -965,6 +1007,39 @@ impl OptiscalerPanel {
         cx.notify();
     }
 
+    fn apply_shortcut_to_all_games(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let next_opt = self.config.shortcut_key.clone();
+        let next_str = next_opt.clone().unwrap_or_default();
+        let b = backend(cx);
+        b.settings
+            .update_app(|app| app.game.optiscaler.shortcut_key = next_str);
+        self.global_shortcut = next_opt.clone();
+        self.key_capture
+            .update(cx, |k, cx| k.set_inherited(next_opt.clone(), cx));
+        let key_name = vk_display_name(next_opt.as_deref().unwrap_or(""));
+        let task = irori_ui::run(cx, async move {
+            b.sync_global_optiscaler_shortcut(next_opt).await
+        });
+        cx.spawn_in(window, async move |_, cx| {
+            let result = task.await;
+            let _ = cx.update(|window, cx| match result {
+                Ok(_) => window.push_notification(
+                    Notification::success(t_args(
+                        "settings.optiscaler.shortcut.applied_all",
+                        &[("key", key_name.as_ref())],
+                    )),
+                    cx,
+                ),
+                Err(e) => window.push_notification(
+                    Notification::error(error_text(&e)).title(t("settings.optiscaler.failed")),
+                    cx,
+                ),
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
     fn render_installing(&self, cx: &mut Context<Self>) -> AnyElement {
         let mut text = self
             .step
@@ -1086,14 +1161,8 @@ impl OptiscalerPanel {
                 field_row(row, control, cx).into_any_element()
             }
             None => {
-                let mut help = self.labels.help.to_string();
-                if let Some(error) = &status.catalog_error {
-                    help.push('\n');
-                    help.push_str(&t_args(
-                        "settings.optiscaler.catalog_failed",
-                        &[("error", error)],
-                    ));
-                }
+                let help =
+                    not_installed_help(status, &self.config, self.global_shortcut.as_deref());
                 let row = RowState {
                     label: self.labels.label.clone(),
                     help: help.into(),
@@ -1245,13 +1314,31 @@ impl OptiscalerPanel {
         )
         .into_any_element();
 
+        let can_apply_all = self.config.shortcut_key != self.global_shortcut;
         let shortcut_row = field_row(
             RowState {
                 label: self.labels.shortcut_label.clone(),
                 help: self.labels.shortcut_help.clone(),
                 ..Default::default()
             },
-            self.key_capture.clone().into_any_element(),
+            h_flex()
+                .gap_2()
+                .items_center()
+                .when(can_apply_all, |row| {
+                    row.child(
+                        Button::new("optiscaler-shortcut-apply-all")
+                            .ghost()
+                            .small()
+                            .label(self.labels.shortcut_apply_all.clone())
+                            .tooltip(self.labels.shortcut_apply_all_tip.clone())
+                            .disabled(busy)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.apply_shortcut_to_all_games(window, cx)
+                            })),
+                    )
+                })
+                .child(self.key_capture.clone())
+                .into_any_element(),
             cx,
         )
         .into_any_element();
@@ -1506,6 +1593,22 @@ mod tests {
     }
 
     #[test]
+    fn unsupported_arch_error_mentions_optiscaler_not_reshade() {
+        crate::i18n::register();
+        let err = anyhow::Error::new(ReshadeError::UnsupportedArch);
+        let optiscaler_text = error_text(&err);
+        assert!(optiscaler_text.contains("OptiScaler"), "{optiscaler_text}");
+        assert!(optiscaler_text.contains("64-bit"), "{optiscaler_text}");
+        assert!(
+            !optiscaler_text.contains("ReShade"),
+            "OptiScaler arch error should not mention ReShade: {optiscaler_text}"
+        );
+
+        let reshade_text = crate::graphics_mods::error_text(&err, GraphicsMod::Reshade);
+        assert!(reshade_text.contains("ReShade"), "{reshade_text}");
+    }
+
+    #[test]
     fn optiscaler_steps_have_localized_text() {
         crate::i18n::register();
         for step in [
@@ -1516,6 +1619,42 @@ mod tests {
             let text = step_text(step);
             assert!(!text.is_empty(), "{step:?} returned empty text");
         }
+    }
+
+    #[test]
+    fn not_installed_help_follows_active_shortcut_key() {
+        crate::i18n::register();
+        let status = OptiscalerStatus::default();
+        let mut cfg = OptiscalerConfig::default();
+
+        let default_help = not_installed_help(&status, &cfg, None);
+        assert!(default_help.contains("Insert"), "{default_help}");
+        assert!(!default_help.contains("FakeNVAPI"), "{default_help}");
+        assert!(!default_help.contains("GitHub"), "{default_help}");
+
+        let inherited_help = not_installed_help(&status, &cfg, Some("0x24"));
+        assert!(inherited_help.contains("Home"), "{inherited_help}");
+        assert!(!inherited_help.contains("Insert"), "{inherited_help}");
+
+        cfg.shortcut_key = Some("0x2E".into());
+        let override_help = not_installed_help(&status, &cfg, Some("0x24"));
+        assert!(override_help.contains("Delete"), "{override_help}");
+        assert!(!override_help.contains("Insert"), "{override_help}");
+        assert!(!override_help.contains("Home"), "{override_help}");
+
+        let err_status = OptiscalerStatus {
+            catalog_error: Some("offline".into()),
+            ..Default::default()
+        };
+        let err_help = not_installed_help(&err_status, &cfg, None);
+        assert!(err_help.contains("Delete"), "{err_help}");
+        assert!(err_help.contains("offline"), "{err_help}");
+
+        let labels = Labels::load();
+        assert!(!labels.channel_help.contains("optiscaler/OptiScaler"));
+        assert!(!labels.driver_help.contains("FakeNVAPI"));
+        assert!(!labels.optipatcher_help.contains("OptiPatcher.asi"));
+        assert!(!labels.shortcut_help.contains("ShortcutKey"));
     }
 
     #[test]

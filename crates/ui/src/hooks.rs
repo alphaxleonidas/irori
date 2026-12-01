@@ -2,12 +2,14 @@
 //! on (the concrete store crates, or another feature). The shell installs them
 //! at startup; feature crates call them.
 
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 
 use anyhow::Result;
 use gpui_kit::{AnyView, App, Global, Task, Window};
 use irori_core::{GameId, Runner};
+use irori_services::LaunchParams;
 
 /// What a Heroic import brought over, for the confirmation message.
 #[derive(Debug, Clone, Default)]
@@ -76,7 +78,11 @@ type OpenFn = Arc<dyn Fn(&mut Window, &mut App)>;
 type StorePageFn = Arc<dyn Fn(Runner, String, &mut Window, &mut App)>;
 type UnlocksFn = Arc<dyn Fn(GameId, Vec<irori_core::Achievement>, &mut App) -> bool>;
 type GameFn = Arc<dyn Fn(GameId, &mut Window, &mut App)>;
+type BeforeLaunchFn = Arc<dyn Fn(&GameId, &LaunchParams, &mut Window, &mut App) -> bool>;
+type ResolveLaunchErrorFn =
+    Arc<dyn Fn(&GameId, LaunchParams, &anyhow::Error, &mut Window, &mut App) -> bool>;
 type GameViewFn = Arc<dyn Fn(GameId, &mut Window, &mut App) -> AnyView>;
+type PathFn = Arc<dyn Fn(PathBuf, &mut Window, &mut App)>;
 type ViewFn = Arc<dyn Fn(&mut Window, &mut App) -> AnyView>;
 
 /// The library's suggestion to read the Steam library from the Steam client
@@ -97,6 +103,11 @@ pub struct Hooks {
     /// Open the "Set up emulation" guide (it lives in the management
     /// screens, which the library and Big Picture don't depend on).
     pub open_emulation_setup: Option<OpenFn>,
+    /// Navigate to the Library screen with the Look popover already open.
+    pub open_library_look: Option<OpenFn>,
+    /// Open the "Getting started" checklist modal (lives in `irori-manage`,
+    /// which `irori-settings` does not depend on).
+    pub open_getting_started: Option<OpenFn>,
     pub import_from_lutris: Option<LutrisFn>,
     pub import_from_bottles: Option<LutrisFn>,
     pub import_from_faugus: Option<LutrisFn>,
@@ -109,8 +120,7 @@ pub struct Hooks {
     /// (Big Picture, which the settings feature doesn't depend on): its
     /// Back calls the given function instead of leaving the screen.
     pub game_settings: Option<GameSettingsFn>,
-    /// Show a page of a store's website in the store window (it lives in
-    /// the management screens).
+    /// Show a page of a store's website (opens in the default browser).
     pub open_store_page: Option<StorePageFn>,
     pub steam_library_hint: Option<SteamLibraryHint>,
     /// Show what a running game just unlocked over it (the notice window
@@ -127,9 +137,6 @@ pub struct Hooks {
     /// computer (the management screens draw it, from stores the library
     /// doesn't know).
     pub found_sources: Option<ViewFn>,
-    /// Make the Accounts view shown inside Settings (lives in `irori-manage`,
-    /// which `irori-settings` does not depend on).
-    pub accounts_view: Option<ViewFn>,
     /// Make the Wine & Proton manager view shown inside Settings.
     pub wine_manager_view: Option<ViewFn>,
     /// Make the Emulators view shown inside Settings.
@@ -137,9 +144,20 @@ pub struct Hooks {
     /// Play one game (its copy) as the game page does: saves conflicts and
     /// missing files answered there (the game feature).
     pub play: Option<GameFn>,
+    /// Intercept a launch before spawning (for example, a one-time first-run
+    /// setup guide for a `self`-managed recompilation port).
+    pub before_launch: Option<BeforeLaunchFn>,
+    /// Handle store-specific typed launch errors (for example, Recomp BYOD
+    /// ROM setup or executable picker modals) across every launch screen.
+    pub resolve_launch_error: Option<ResolveLaunchErrorFn>,
     /// Install one game (its copy): the install sheet, or the store's own
     /// client for games Irori doesn't install (the game feature).
     pub install: Option<GameFn>,
+    /// Open the launch troubleshooter for one game (the game feature).
+    pub troubleshoot: Option<GameFn>,
+    /// Open the "Add game" dialog pre-filled for a local file or folder
+    /// (lives in the library feature, which the manage feature doesn't depend on).
+    pub add_to_library: Option<PathFn>,
 }
 
 impl Global for Hooks {}
@@ -170,20 +188,34 @@ pub fn open_emulation_setup(window: &mut Window, cx: &mut App) {
     }
 }
 
+/// Navigate to the Library screen and open the Look popover; without the hook
+/// (tests), navigate to the Library screen.
+pub fn open_library_look(window: &mut Window, cx: &mut App) {
+    match cx
+        .try_global::<Hooks>()
+        .and_then(|h| h.open_library_look.clone())
+    {
+        Some(open) => open(window, cx),
+        None => crate::navigate(crate::Route::Library, cx),
+    }
+}
+
+/// Open the "Getting started" checklist modal when the hook is installed.
+pub fn open_getting_started(window: &mut Window, cx: &mut App) {
+    if let Some(open) = cx
+        .try_global::<Hooks>()
+        .and_then(|h| h.open_getting_started.clone())
+    {
+        open(window, cx);
+    }
+}
+
 /// The game sources found on this computer, for the empty library; `None`
 /// without the hook (tests), where the library says it is empty instead.
 pub fn found_sources(window: &mut Window, cx: &mut App) -> Option<AnyView> {
     let hook = cx
         .try_global::<Hooks>()
         .and_then(|h| h.found_sources.clone())?;
-    Some(hook(window, cx))
-}
-
-/// The Accounts view embedded inside Settings; `None` without the hook (tests).
-pub fn accounts_view(window: &mut Window, cx: &mut App) -> Option<AnyView> {
-    let hook = cx
-        .try_global::<Hooks>()
-        .and_then(|h| h.accounts_view.clone())?;
     Some(hook(window, cx))
 }
 
@@ -344,6 +376,16 @@ pub fn install_game(id: GameId, window: &mut Window, cx: &mut App) {
     }
 }
 
+/// Open the "Add game" dialog pre-filled with `path` (a downloaded file or folder).
+pub fn add_to_library(path: PathBuf, window: &mut Window, cx: &mut App) {
+    if let Some(open) = cx
+        .try_global::<Hooks>()
+        .and_then(|h| h.add_to_library.clone())
+    {
+        open(path, window, cx);
+    }
+}
+
 /// Ask to uninstall `id`, with the game feature's confirmation; without the
 /// hook, open the game's page, where Uninstall is.
 pub fn uninstall(id: GameId, window: &mut Window, cx: &mut App) {
@@ -353,8 +395,8 @@ pub fn uninstall(id: GameId, window: &mut Window, cx: &mut App) {
     }
 }
 
-/// Show `url`, a page of `runner`'s website, in the store window; without
-/// the hook, in the browser.
+/// Open `url`, a page of `runner`'s website, via the registered hook or
+/// directly in the default browser.
 pub fn open_store_page(runner: Runner, url: String, window: &mut Window, cx: &mut App) {
     match cx
         .try_global::<Hooks>()
@@ -397,6 +439,16 @@ pub fn dismiss_steam_library_hint(cx: &mut App) {
     }
 }
 
+/// Open the launch troubleshooter for `id`, when the game feature hook is installed.
+pub fn open_troubleshooter(id: GameId, window: &mut Window, cx: &mut App) {
+    if let Some(open) = cx
+        .try_global::<Hooks>()
+        .and_then(|h| h.troubleshoot.clone())
+    {
+        open(id, window, cx);
+    }
+}
+
 /// Whether a Lutris library exists on this computer (native or Flatpak).
 pub fn lutris_detected() -> bool {
     let home = dirs::home_dir().unwrap_or_default();
@@ -413,4 +465,31 @@ pub fn lutris_detected() -> bool {
 /// Whether a Heroic installation with importable data exists.
 pub fn heroic_detected() -> bool {
     irori_core::paths::heroic_config_dir().is_some()
+}
+
+/// Intercept a launch before spawning when a feature registers a guided
+/// pre-launch check (for example, a Recomp `self`-setup first-run dialog).
+pub fn before_launch(
+    id: &GameId,
+    params: &LaunchParams,
+    window: &mut Window,
+    cx: &mut App,
+) -> bool {
+    cx.try_global::<Hooks>()
+        .and_then(|h| h.before_launch.clone())
+        .is_some_and(|f| f(id, params, window, cx))
+}
+
+/// Ask the registered feature resolver to handle a typed launch error (such as
+/// missing Recomp BYOD ROM files or missing executable) with a guided modal.
+pub fn resolve_launch_error(
+    id: &GameId,
+    params: LaunchParams,
+    error: &anyhow::Error,
+    window: &mut Window,
+    cx: &mut App,
+) -> bool {
+    cx.try_global::<Hooks>()
+        .and_then(|h| h.resolve_launch_error.clone())
+        .is_some_and(|f| f(id, params, error, window, cx))
 }

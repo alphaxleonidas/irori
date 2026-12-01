@@ -8,6 +8,7 @@ use crate::Runner;
 use super::{
     AchievementToastPrefs, BackupPrefs, DEFAULT_ART_CACHE_LIMIT, DEFAULT_STEAM_TAG_LIMIT,
     GameSettings, OverlayPrefs, ProtonCpuLevel, SunshinePrefs, SyncPrefs, UiPrefs,
+    WebDownloadPrefs,
 };
 
 /// Layout of the Stores → Deals view (`iroriDealsLayout`).
@@ -66,6 +67,11 @@ pub struct AppSettings {
     pub check_updates_interval: u32,
     pub custom_wine_paths: Vec<String>,
     pub dark_tray_icon: bool,
+    /// Use the desktop icon theme's generic games icon (`applications-games`
+    /// or `applications-games-symbolic`) in the Linux system tray instead of
+    /// Irori's logo. Irori-only.
+    #[serde(rename = "iroriGenericTrayIcon")]
+    pub generic_tray_icon: bool,
     pub default_install_path: String,
     /// Install each store's games in a folder of the store's own inside
     /// `defaultInstallPath` (`Games/Irori/GOG/<game>`). Irori-only.
@@ -124,6 +130,7 @@ pub struct AppSettings {
     pub start_with_system_minimized: bool,
     pub allow_installation_broken_anticheat: bool,
     pub show_valve_proton: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub steam_grid_db_api_key: String,
     pub comet_support: bool,
     pub zoom_platform: bool,
@@ -139,6 +146,12 @@ pub struct AppSettings {
     /// language's region, else `US`. Irori-only.
     #[serde(rename = "iroriXboxMarket")]
     pub xbox_market: String,
+    /// Detect locally installed Steam games and watch Steam's library folders
+    /// (`iroriSteamLocal`). Defaults to `true` for existing configs and tests;
+    /// brand-new desktop installs start with it off until the user connects
+    /// Steam in onboarding, Stores, or Accounts. Irori-only.
+    #[serde(rename = "iroriSteamLocal")]
+    pub steam_local: bool,
     /// UI language code ("en", "de", …).
     #[serde(rename = "uiLanguage")]
     pub ui_language: String,
@@ -216,6 +229,22 @@ pub struct AppSettings {
     /// (`iroriDealsHideOwned`). Irori-only.
     #[serde(rename = "iroriDealsHideOwned")]
     pub deals_hide_owned: bool,
+    /// Show the Recomp catalog tab on the Stores page; off, it is neither
+    /// shown nor requested. Irori-only.
+    #[serde(rename = "iroriRecomps")]
+    pub recomps: bool,
+    /// Extra backup folders searched only by Recomps (never scanned into the
+    /// emulation library). Irori-only.
+    #[serde(
+        rename = "iroriRecompSources",
+        default,
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub recomp_sources: Vec<String>,
+    /// Optional override URL for the Recomp JSON catalog (empty uses the
+    /// default RecompLauncher PC catalog). Irori-only.
+    #[serde(rename = "iroriRecompsCatalogUrl", default)]
+    pub recomps_catalog_url: String,
     /// Whether Irori probes the connection, takes it as working, or works
     /// offline and never reaches the internet. Irori-only.
     #[serde(rename = "iroriNetworkMode")]
@@ -272,6 +301,14 @@ pub struct AppSettings {
     /// players gave than the strongest are left out too. Irori-only.
     #[serde(rename = "iroriSteamTagLimit")]
     pub steam_tag_limit: u32,
+    /// Show the News tab on the Stores page and on linked game pages; off,
+    /// news is neither shown nor asked for. Irori-only.
+    #[serde(rename = "iroriNews")]
+    pub news: bool,
+    /// Hide promotional, sale, bundle, and award-voting posts on the Stores
+    /// News tab (`iroriNewsHidePromos`). Irori-only.
+    #[serde(rename = "iroriNewsHidePromos")]
+    pub news_hide_promos: bool,
     /// The user's own launch presets. Irori-only.
     #[serde(rename = "iroriLaunchPresets")]
     pub launch_presets: Vec<crate::launch_extras::LaunchPreset>,
@@ -322,6 +359,10 @@ pub struct AppSettings {
     /// Irori-only.
     #[serde(rename = "iroriHud", default)]
     pub hud: crate::hud::GlobalHudSettings,
+    /// Direct HTTP/HTTPS link and opt-in BitTorrent download manager settings
+    /// (`iroriWebDownloads`). Irori-only.
+    #[serde(rename = "iroriWebDownloads")]
+    pub web_downloads: WebDownloadPrefs,
 }
 
 impl Default for AppSettings {
@@ -349,6 +390,9 @@ impl Default for AppSettings {
             deals_region: String::new(),
             deals_layout: DealsLayout::Grid,
             deals_hide_owned: true,
+            recomps: true,
+            recomp_sources: Vec::new(),
+            recomps_catalog_url: String::new(),
             network_mode: crate::net::NetworkMode::Auto,
             network_timeout: 0,
             save_snapshots: DEFAULT_SAVE_SNAPSHOTS,
@@ -361,6 +405,8 @@ impl Default for AppSettings {
             launchbox: false,
             steam_title_match: false,
             steam_tag_limit: DEFAULT_STEAM_TAG_LIMIT,
+            news: true,
+            news_hide_promos: false,
             launch_presets: Vec::new(),
             ludusavi_path: String::new(),
             ludusavi_backup_path: String::new(),
@@ -372,6 +418,7 @@ impl Default for AppSettings {
             sunshine: SunshinePrefs::default(),
             overlay: OverlayPrefs::default(),
             hud: crate::hud::GlobalHudSettings::default(),
+            web_downloads: WebDownloadPrefs::default(),
             game: GameSettings::default(),
             add_desktop_shortcuts: false,
             add_start_menu_shortcuts: false,
@@ -383,6 +430,7 @@ impl Default for AppSettings {
             check_updates_interval: 10,
             custom_wine_paths: Vec::new(),
             dark_tray_icon: false,
+            generic_tray_icon: false,
             default_install_path: games.to_string_lossy().into_owned(),
             install_per_store: false,
             library_folders: Vec::new(),
@@ -424,76 +472,10 @@ impl Default for AppSettings {
             itch_io: false,
             xbox: false,
             xbox_market: String::new(),
+            steam_local: true,
             ui_language: "en".into(),
             ui: UiPrefs::default(),
         }
-    }
-}
-
-/// Which stores Irori shows. A hidden store keeps its sign-in and installed
-/// games on disk; its games, account card and store page are left out.
-/// ZOOM Platform follows `zoomPlatform`, itch.io follows `iroriItchIo`, and
-/// apps the user added are always shown.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct ShownStores {
-    pub epic: bool,
-    pub gog: bool,
-    pub amazon: bool,
-    pub steam: bool,
-}
-
-impl Default for ShownStores {
-    fn default() -> Self {
-        Self {
-            epic: true,
-            gog: true,
-            amazon: true,
-            steam: true,
-        }
-    }
-}
-
-impl ShownStores {
-    /// Whether the store's games and pages are shown.
-    pub fn shows(&self, runner: Runner) -> bool {
-        match runner {
-            Runner::Legendary => self.epic,
-            Runner::Gog => self.gog,
-            Runner::Nile => self.amazon,
-            Runner::Steam => self.steam,
-            Runner::Zoom
-            | Runner::Itch
-            | Runner::Xbox
-            | Runner::Sideload
-            | Runner::Emulation
-            | Runner::Launchers => true,
-        }
-    }
-
-    /// Show or hide a store. ZOOM Platform, itch.io and added apps have no
-    /// switch here, so they are left as they are.
-    pub fn set(&mut self, runner: Runner, shown: bool) {
-        match runner {
-            Runner::Legendary => self.epic = shown,
-            Runner::Gog => self.gog = shown,
-            Runner::Nile => self.amazon = shown,
-            Runner::Steam => self.steam = shown,
-            Runner::Zoom
-            | Runner::Itch
-            | Runner::Xbox
-            | Runner::Sideload
-            | Runner::Emulation
-            | Runner::Launchers => {}
-        }
-    }
-
-    /// Whether the store can be hidden with [`ShownStores::set`].
-    pub fn can_hide(runner: Runner) -> bool {
-        matches!(
-            runner,
-            Runner::Legendary | Runner::Gog | Runner::Nile | Runner::Steam
-        )
     }
 }
 
@@ -546,6 +528,12 @@ impl AppSettings {
         };
         let base = base.trim_end_matches(['/', '\\']);
         format!("{base}{separator}{}", runner.store_name())
+    }
+
+    /// Effective folder for direct-link and BitTorrent downloads.
+    pub fn web_download_folder(&self) -> PathBuf {
+        self.web_downloads
+            .resolved_default_folder(&self.default_install_path)
     }
 
     /// Every library folder: the default install folder first (unnamed),
@@ -629,6 +617,12 @@ pub fn library_folder_of(folders: &[LibraryFolder], install: &std::path::Path) -
 fn installs_per_store(runner: Runner) -> bool {
     matches!(
         runner,
-        Runner::Legendary | Runner::Gog | Runner::Nile | Runner::Zoom | Runner::Itch | Runner::Xbox
+        Runner::Legendary
+            | Runner::Gog
+            | Runner::Nile
+            | Runner::Zoom
+            | Runner::Itch
+            | Runner::Xbox
+            | Runner::Recomp
     )
 }

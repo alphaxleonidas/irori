@@ -1,8 +1,7 @@
 use super::options::{
-    AGE_RATING_BOARDS, ART_CACHE_LIMIT, BIG_PICTURE_SCALE, COVER_CAPTION, COVER_CORNERS, COVER_FIT,
-    COVER_HOVER, COVER_SHAPE, DENSITY, FOCUS_COLUMNS, FOCUS_COVER_SIZE, LIBRARY_BACKGROUND,
-    LIBRARY_LAYOUT, LUDUSAVI_DIFFERENTIAL_LIMIT, LUDUSAVI_FULL_LIMIT, NEEDS_AGE_RATINGS,
-    NEEDS_STORE_BADGES, NEEDS_WALLPAPER_COLORS, PROTON_CPU_LEVEL, THEME_MODE, TRANSLUCENCY,
+    ART_CACHE_LIMIT, COVER_HOVER, DENSITY, FOCUS_COLUMNS, LIBRARY_BACKGROUND,
+    LUDUSAVI_DIFFERENTIAL_LIMIT, LUDUSAVI_FULL_LIMIT, NEEDS_WALLPAPER_COLORS, PROTON_CPU_LEVEL,
+    THEME_MODE, TRANSLUCENCY,
 };
 use super::types::{
     ActionKind, CustomKind,
@@ -37,19 +36,54 @@ pub(super) const APPEARANCE: &[FieldSpec] = &[
         "palette",
         "catppuccin",
         "gruvbox",
+        "tokyo",
+        "everforest",
+        "solarized",
+        "ayu",
         "omarchy",
         "cosmic",
+        "kde",
     ]),
     app(
-        "iroriUi.systemAccent",
-        "settings.field.ui_system_accent.label",
+        "iroriUi.accentColor",
+        "settings.field.ui_accent_color.label",
         Appearance,
         "settings.group.theme",
-        Toggle,
+        Custom(CustomKind::AccentColor),
     )
-    .help("settings.field.ui_system_accent.help")
-    .tooltip("settings.field.ui_system_accent.tip")
-    .keywords(&["accent", "colour", "color", "highlight", "system", "tint"]),
+    .help("settings.field.ui_accent_color.help")
+    .tooltip("settings.field.ui_accent_color.tip")
+    .keywords(&[
+        "accent",
+        "colour",
+        "color",
+        "highlight",
+        "tint",
+        "picker",
+        "system",
+        "desktop",
+        "hue",
+        "wheel",
+        "custom",
+    ]),
+    app(
+        "iroriUi.translucency",
+        "settings.field.ui_translucency.label",
+        Appearance,
+        "settings.group.theme",
+        Choice(TRANSLUCENCY),
+    )
+    .help("settings.field.ui_translucency.help")
+    .tooltip("settings.field.ui_translucency.tip")
+    .keywords(&[
+        "translucency",
+        "transparency",
+        "blur",
+        "glass",
+        "vibrancy",
+        "mica",
+        "acrylic",
+    ]),
     app(
         "iroriUi.wallpaperColors",
         "settings.field.ui_wallpaper_colors.label",
@@ -90,58 +124,30 @@ pub(super) const APPEARANCE: &[FieldSpec] = &[
     ])
     .requires(NEEDS_WALLPAPER_COLORS),
     app(
-        "iroriUi.accentColor",
-        "settings.field.ui_accent_color.label",
+        "iroriUi.fontFamily",
+        "settings.field.ui_font_family.label",
         Appearance,
-        "settings.group.theme",
-        Custom(CustomKind::AccentColor),
+        "settings.group.interface",
+        Custom(CustomKind::FontFamily),
     )
-    .help("settings.field.ui_accent_color.help")
-    .tooltip("settings.field.ui_accent_color.tip")
-    .keywords(&["accent", "colour", "color", "highlight", "tint", "picker"]),
-    app(
-        "iroriUi.translucency",
-        "settings.field.ui_translucency.label",
-        Appearance,
-        "settings.group.theme",
-        Choice(TRANSLUCENCY),
-    )
-    .help("settings.field.ui_translucency.help")
-    .tooltip("settings.field.ui_translucency.tip")
-    .keywords(&[
-        "translucency",
-        "transparency",
-        "blur",
-        "glass",
-        "vibrancy",
-        "mica",
-        "acrylic",
-    ]),
+    .help("settings.field.ui_font_family.help")
+    .tooltip("settings.field.ui_font_family.tip")
+    .keywords(&["font", "typeface", "manrope", "text", "family"]),
     app(
         "iroriUi.fontSize",
         "settings.field.ui_font_size.label",
         Appearance,
-        "settings.group.size",
+        "settings.group.interface",
         Custom(CustomKind::FontSize),
     )
     .help("settings.field.ui_font_size.help")
     .tooltip("settings.field.ui_font_size.tip")
     .keywords(&["zoom", "font", "scale", "text size"]),
     app(
-        "iroriUi.tileSize",
-        "settings.field.ui_tile_size.label",
-        Appearance,
-        "settings.group.size",
-        Custom(CustomKind::TileSize),
-    )
-    .help("settings.field.ui_tile_size.help")
-    .tooltip("settings.field.ui_tile_size.tip")
-    .keywords(&["tile", "grid", "cover", "library"]),
-    app(
         "iroriUi.density",
         "settings.field.ui_density.label",
         Appearance,
-        "settings.group.size",
+        "settings.group.interface",
         Choice(DENSITY),
     )
     .help("settings.field.ui_density.help")
@@ -150,320 +156,22 @@ pub(super) const APPEARANCE: &[FieldSpec] = &[
         "density", "compact", "spacious", "spacing", "padding", "dense",
     ]),
     app(
-        "iroriUi.bigPictureScale",
-        "settings.field.ui_big_picture_scale.label",
-        Appearance,
-        "settings.group.size",
-        Choice(BIG_PICTURE_SCALE),
-    )
-    .help("settings.field.ui_big_picture_scale.help")
-    .tooltip("settings.field.ui_big_picture_scale.tip")
-    .keywords(&[
-        "big picture",
-        "tv",
-        "console",
-        "zoom",
-        "scale",
-        "steam deck",
-    ]),
-    app(
-        "iroriUi.libraryLayout",
-        "settings.field.ui_library_layout.label",
-        Appearance,
-        "settings.group.library",
-        Choice(LIBRARY_LAYOUT),
-    )
-    .tooltip("settings.field.ui_library_layout.tip")
-    .keywords(&["grid", "list", "focus", "view"]),
-    app(
-        "iroriUi.showStoreBadges",
-        "settings.field.ui_show_store_badges.label",
-        Appearance,
-        "settings.group.library",
-        Toggle,
-    )
-    .tooltip("settings.field.ui_show_store_badges.tip")
-    .keywords(&["badge", "store", "label"]),
-    app(
-        "iroriUi.storeBadgesAlways",
-        "settings.field.ui_store_badges_always.label",
-        Appearance,
-        "settings.group.library",
-        Toggle,
-    )
-    .help("settings.field.ui_store_badges_always.help")
-    .keywords(&["badge", "store", "logo", "always", "cover", "emulator"])
-    .requires(NEEDS_STORE_BADGES),
-    app(
-        "iroriUi.storeBadgesOneStore",
-        "settings.field.ui_store_badges_one_store.label",
-        Appearance,
-        "settings.group.library",
-        Toggle,
-    )
-    .help("settings.field.ui_store_badges_one_store.help")
-    .keywords(&["badge", "store", "filter", "one store"])
-    .requires(NEEDS_STORE_BADGES),
-    app(
-        "iroriUi.groupCopies",
-        "settings.field.ui_group_copies.label",
-        Appearance,
-        "settings.group.library",
-        Toggle,
-    )
-    .help("settings.field.ui_group_copies.help")
-    .tooltip("settings.field.ui_group_copies.tip")
-    .keywords(&["copies", "duplicate", "stores", "merge", "combine", "group"]),
-    app(
-        "iroriUi.programIconArt",
-        "settings.field.ui_program_icon_art.label",
-        Appearance,
-        "settings.group.library",
-        Toggle,
-    )
-    .help("settings.field.ui_program_icon_art.help")
-    .keywords(&[
-        "icon",
-        "exe",
-        "program",
-        "cover",
-        "art",
-        "missing",
-        "placeholder",
-        "lutris",
-    ]),
-    app(
-        "iroriUi.showAgeRatings",
-        "settings.field.ui_show_age_ratings.label",
-        Appearance,
-        "settings.group.library",
-        Toggle,
-    )
-    .help("settings.field.ui_show_age_ratings.help")
-    .keywords(&["age", "rating", "pegi", "esrb", "usk", "cero", "board"]),
-    app(
-        "iroriUi.ageRatingBoard",
-        "settings.field.ui_age_rating_board.label",
-        Appearance,
-        "settings.group.library",
-        Choice(AGE_RATING_BOARDS),
-    )
-    .help("settings.field.ui_age_rating_board.help")
-    .keywords(&[
-        "age", "rating", "pegi", "esrb", "usk", "cero", "board", "region",
-    ])
-    .requires(NEEDS_AGE_RATINGS),
-    app(
-        "iroriUi.trailerAutoplay",
-        "settings.field.ui_trailer_autoplay.label",
-        Appearance,
-        "settings.group.library",
-        Toggle,
-    )
-    .help("settings.field.ui_trailer_autoplay.help")
-    .keywords(&["trailer", "video", "movie", "autoplay", "ffmpeg"]),
-    app(
-        "iroriUi.coverCompatBadges",
-        "settings.field.ui_cover_compat_badges.label",
-        Appearance,
-        "settings.group.library",
-        Toggle,
-    )
-    .help("settings.field.ui_cover_compat_badges.help")
-    .keywords(&[
-        "protondb",
-        "steam deck",
-        "deck",
-        "linux",
-        "compat",
-        "compatibility",
-        "badge",
-        "cover",
-    ]),
-    app(
-        "iroriUi.coverCategories",
-        "settings.field.ui_cover_categories.label",
-        Appearance,
-        "settings.group.library",
-        Toggle,
-    )
-    .help("settings.field.ui_cover_categories.help")
-    .tooltip("settings.field.ui_cover_categories.tip")
-    .keywords(&["category", "categories", "tag", "cover", "label"]),
-    app(
-        "iroriUi.coverCorners",
-        "settings.field.ui_cover_corners.label",
-        Appearance,
-        "settings.group.library",
-        Choice(COVER_CORNERS),
-    )
-    .keywords(&["cover", "corner", "round", "square", "radius"]),
-    app(
-        "iroriUi.coverFit",
-        "settings.field.ui_cover_fit.label",
-        Appearance,
-        "settings.group.library",
-        Choice(COVER_FIT),
-    )
-    .help("settings.field.ui_cover_fit.help")
-    .keywords(&[
-        "cover", "crop", "whole", "fit", "box art", "shape", "square", "wide", "aspect",
-    ]),
-    app(
-        "iroriUi.coverShape",
-        "settings.field.ui_cover_shape.label",
-        Appearance,
-        "settings.group.library",
-        Choice(COVER_SHAPE),
-    )
-    .help("settings.field.ui_cover_shape.help")
-    .keywords(&[
-        "cover", "shape", "square", "banner", "wide", "hero", "aspect",
-    ]),
-    app(
-        "iroriUi.coverCaption",
-        "settings.field.ui_cover_caption.label",
-        Appearance,
-        "settings.group.library",
-        Choice(COVER_CAPTION),
-    )
-    .help("settings.field.ui_cover_caption.help")
-    .keywords(&["cover", "caption", "title", "name", "text", "label"]),
-    app(
-        "iroriUi.coverHover",
-        "settings.field.ui_cover_hover.label",
-        Appearance,
-        "settings.group.library",
-        Choice(COVER_HOVER),
-    )
-    .keywords(&["cover", "hover", "lift", "pointer", "focus", "animation"]),
-    app(
-        "iroriUi.libraryFocusColumns",
-        "settings.field.ui_focus_columns.label",
-        Appearance,
-        "settings.group.library",
-        Choice(FOCUS_COLUMNS),
-    )
-    .help("settings.field.ui_focus_columns.help")
-    .keywords(&["focus", "column", "covers", "row", "width", "resize"]),
-    app(
-        "iroriUi.libraryFocusCoverSize",
-        "settings.field.ui_focus_cover_size.label",
-        Appearance,
-        "settings.group.library",
-        Choice(FOCUS_COVER_SIZE),
-    )
-    .keywords(&["focus", "cover", "size", "small", "large", "column"]),
-    app(
-        "iroriUi.libraryOpenDetailsOnSelect",
-        "settings.field.ui_open_details_on_select.label",
-        Appearance,
-        "settings.group.library",
-        Toggle,
-    )
-    .help("settings.field.ui_open_details_on_select.help")
-    .keywords(&["click", "drawer", "details", "select", "grid", "panel"]),
-    app(
-        "iroriUi.libraryAutoLayout",
-        "settings.field.ui_auto_layout.label",
-        Appearance,
-        "settings.group.library",
-        Toggle,
-    )
-    .help("settings.field.ui_auto_layout.help")
-    .keywords(&[
-        "focus",
-        "grid",
-        "width",
-        "window",
-        "automatic",
-        "resize",
-        "layout",
-    ]),
-    app(
-        "iroriUi.coverFavourite",
-        "settings.field.ui_cover_favourite.label",
-        Appearance,
-        "settings.group.library",
-        Toggle,
-    )
-    .keywords(&["cover", "favourite", "favorite", "star"]),
-    app(
-        "iroriUi.libraryGreeting",
-        "settings.field.ui_library_greeting.label",
-        Appearance,
-        "settings.group.library",
-        Toggle,
-    )
-    .help("settings.field.ui_library_greeting.help")
-    .keywords(&["greeting", "welcome", "hello", "name", "header", "library"]),
-    app(
-        "iroriUi.libraryQuickControls",
-        "settings.field.ui_library_quick_controls.label",
-        Appearance,
-        "settings.group.library",
-        Toggle,
-    )
-    .help("settings.field.ui_library_quick_controls.help")
-    .tooltip("settings.field.ui_library_quick_controls.tip")
-    .keywords(&[
-        "quick",
-        "sort",
-        "filter",
-        "installed",
-        "favourites",
-        "favorites",
-        "group",
-        "header",
-        "toolbar",
-    ]),
-    app(
         "iroriUi.reduceMotion",
         "settings.field.ui_reduce_motion.label",
         Appearance,
-        "settings.group.motion",
+        "settings.group.interface",
         Toggle,
     )
     .help("settings.field.ui_reduce_motion.help")
     .tooltip("settings.field.ui_reduce_motion.tip")
-    .keywords(&["animation", "accessibility", "motion"]),
-    app(
-        "disableAnimations",
-        "settings.field.disable_animations.label",
-        Appearance,
-        "settings.group.motion",
-        Toggle,
-    )
-    .tooltip("settings.field.disable_animations.tip")
-    .keywords(&["animation", "accessibility"]),
-    app(
-        "iroriUi.middleClickScroll",
-        "settings.field.ui_middle_click_scroll.label",
-        Appearance,
-        "settings.group.mouse",
-        Toggle,
-    )
-    .help("settings.field.ui_middle_click_scroll.help")
-    .tooltip("settings.field.ui_middle_click_scroll.tip")
     .keywords(&[
-        "middle",
-        "mouse",
-        "scroll",
-        "autoscroll",
-        "wheel",
-        "drag",
-        "scrollanywhere",
+        "animation",
+        "animations",
+        "disable animations",
+        "transitions",
+        "accessibility",
+        "motion",
     ]),
-    app(
-        "iroriUi.fontFamily",
-        "settings.field.ui_font_family.label",
-        Appearance,
-        "settings.group.font",
-        Custom(CustomKind::FontFamily),
-    )
-    .help("settings.field.ui_font_family.help")
-    .tooltip("settings.field.ui_font_family.tip")
-    .keywords(&["font", "typeface", "manrope", "text", "family"]),
     app(
         "iroriUi.libraryBackground",
         "settings.field.ui_library_background.label",
@@ -511,15 +219,117 @@ pub(super) const APPEARANCE: &[FieldSpec] = &[
     .help("settings.field.ui_library_background_dim.help")
     .tooltip("settings.field.ui_library_background_dim.tip")
     .keywords(&["background", "dim", "darken", "fade"]),
+    app(
+        "panel.library-look-shortcut",
+        "settings.appearance.look_shortcut_title",
+        Appearance,
+        "settings.group.library_look",
+        Panel(PanelKind::LibraryLookShortcut),
+    )
+    .help("settings.appearance.look_shortcut_help")
+    .keywords(&[
+        "look",
+        "layout",
+        "grid",
+        "list",
+        "focus",
+        "cover",
+        "covers",
+        "tile",
+        "size",
+        "shape",
+        "box art",
+        "square",
+        "banner",
+        "corners",
+        "rounded",
+        "caption",
+        "title",
+        "badges",
+        "store",
+        "favourite",
+        "favorite",
+        "star",
+        "protondb",
+        "steam deck",
+        "categories",
+        "tags",
+        "columns",
+        "row size",
+        "above the library",
+        "recently played",
+        "top section",
+        "crop",
+        "whole",
+        "fit",
+        "aspect",
+        "one store",
+    ]),
+    app(
+        "iroriUi.libraryQuickControls",
+        "settings.field.ui_library_quick_controls.label",
+        Appearance,
+        "settings.group.library_look",
+        Toggle,
+    )
+    .help("settings.field.ui_library_quick_controls.help")
+    .tooltip("settings.field.ui_library_quick_controls.tip")
+    .keywords(&[
+        "quick",
+        "view tabs",
+        "tabs",
+        "sort",
+        "filter",
+        "installed",
+        "favourites",
+        "favorites",
+        "group",
+        "header",
+        "toolbar",
+    ]),
+    app(
+        "iroriUi.coverHover",
+        "settings.field.ui_cover_hover.label",
+        Appearance,
+        "settings.group.library_look",
+        Choice(COVER_HOVER),
+    )
+    .keywords(&["cover", "hover", "lift", "pointer", "focus", "animation"]),
+    app(
+        "iroriUi.libraryFocusColumns",
+        "settings.field.ui_focus_columns.label",
+        Appearance,
+        "settings.group.library_look",
+        Choice(FOCUS_COLUMNS),
+    )
+    .help("settings.field.ui_focus_columns.help")
+    .keywords(&["focus", "column", "covers", "row", "width", "resize"]),
+    app(
+        "iroriUi.libraryAutoLayout",
+        "settings.field.ui_auto_layout.label",
+        Appearance,
+        "settings.group.library_look",
+        Toggle,
+    )
+    .help("settings.field.ui_auto_layout.help")
+    .keywords(&[
+        "focus",
+        "grid",
+        "width",
+        "window",
+        "automatic",
+        "resize",
+        "layout",
+    ]),
 ];
 
 pub(super) const ADVANCED: &[FieldSpec] = &[
-    // ---- Advanced ----
+    // ---- Advanced -> Artwork & metadata ----
     app(
         "steamGridDbApiKey",
         "settings.field.steam_grid_db_api_key.label",
         Advanced,
-        "settings.group.artwork",
+        "settings.group.artwork_sources",
         Text(TextKind::Secret),
     )
     .help("settings.field.steam_grid_db_api_key.help")
@@ -527,29 +337,10 @@ pub(super) const ADVANCED: &[FieldSpec] = &[
     .placeholder(Key("settings.field.steam_grid_db_api_key.placeholder"))
     .keywords(&["steamgriddb", "artwork", "cover", "key"]),
     app(
-        "iroriArtCacheLimit",
-        "settings.field.art_cache_limit.label",
-        Advanced,
-        "settings.group.artwork",
-        Choice(ART_CACHE_LIMIT),
-    )
-    .help("settings.field.art_cache_limit.help")
-    .tooltip("settings.field.art_cache_limit.tip")
-    .keywords(&[
-        "art",
-        "image",
-        "cache",
-        "disk",
-        "space",
-        "size",
-        "limit",
-        "thumbnail",
-    ]),
-    app(
         "iroriIgdb",
         "settings.field.igdb.label",
         Advanced,
-        "settings.group.artwork",
+        "settings.group.artwork_sources",
         Toggle,
     )
     .help("settings.field.igdb.help")
@@ -565,13 +356,23 @@ pub(super) const ADVANCED: &[FieldSpec] = &[
         "screenshots",
     ]),
     app(
+        "panel.igdb",
+        "settings.field.panel_igdb.label",
+        Advanced,
+        "settings.group.artwork_sources",
+        Panel(PanelKind::Igdb),
+    )
+    .tooltip("settings.field.panel_igdb.tip")
+    .keywords(&["igdb", "twitch", "client id", "client secret"]),
+    app(
         "iroriSteamTitleMatch",
         "settings.field.steam_title_match.label",
         Advanced,
-        "settings.group.artwork",
+        "settings.group.artwork_sources",
         Toggle,
     )
     .help("settings.field.steam_title_match.help")
+    .tooltip("settings.field.steam_title_match.tip")
     .keywords(&[
         "steam", "app id", "link", "match", "tags", "protondb", "metadata",
     ]),
@@ -579,28 +380,21 @@ pub(super) const ADVANCED: &[FieldSpec] = &[
         "iroriSteamTagLimit",
         "settings.field.steam_tag_limit.label",
         Advanced,
-        "settings.group.artwork",
+        "settings.group.artwork_sources",
         Text(TextKind::Number { min: 5, max: 20 }),
     )
     .help("settings.field.steam_tag_limit.help")
+    .tooltip("settings.field.steam_tag_limit.tip")
     .keywords(&["steam", "tags", "limit", "metadata"]),
-    app(
-        "panel.igdb",
-        "settings.field.panel_igdb.label",
-        Advanced,
-        "settings.group.artwork",
-        Panel(PanelKind::Igdb),
-    )
-    .tooltip("settings.field.panel_igdb.tip")
-    .keywords(&["igdb", "twitch", "client id", "client secret"]),
     app(
         "iroriVndb",
         "settings.field.vndb.label",
         Advanced,
-        "settings.group.artwork",
+        "settings.group.artwork_sources",
         Toggle,
     )
     .help("settings.field.vndb.help")
+    .tooltip("settings.field.vndb.tip")
     .keywords(&[
         "vndb",
         "visual novel",
@@ -614,10 +408,11 @@ pub(super) const ADVANCED: &[FieldSpec] = &[
         "iroriLaunchBox",
         "settings.field.launchbox.label",
         Advanced,
-        "settings.group.artwork",
+        "settings.group.artwork_sources",
         Toggle,
     )
     .help("settings.field.launchbox.help")
+    .tooltip("settings.field.launchbox.tip")
     .keywords(&[
         "launchbox",
         "box art",
@@ -631,10 +426,50 @@ pub(super) const ADVANCED: &[FieldSpec] = &[
         "panel.launchbox",
         "settings.field.panel_launchbox.label",
         Advanced,
-        "settings.group.artwork",
+        "settings.group.artwork_sources",
         Panel(PanelKind::LaunchBox),
     )
     .keywords(&["launchbox", "game list", "remove", "disk", "space"]),
+    app(
+        "iroriUi.programIconArt",
+        "settings.field.ui_program_icon_art.label",
+        Advanced,
+        "settings.group.artwork_sources",
+        Toggle,
+    )
+    .help("settings.field.ui_program_icon_art.help")
+    .keywords(&[
+        "icon",
+        "exe",
+        "program",
+        "cover",
+        "art",
+        "missing",
+        "placeholder",
+        "lutris",
+    ]),
+    app(
+        "iroriArtCacheLimit",
+        "settings.field.art_cache_limit.label",
+        Advanced,
+        "settings.group.artwork_cache",
+        Choice(ART_CACHE_LIMIT),
+    )
+    .help("settings.field.art_cache_limit.help")
+    .tooltip("settings.field.art_cache_limit.tip")
+    .keywords(&[
+        "art",
+        "image",
+        "cache",
+        "clear",
+        "stale metadata",
+        "disk",
+        "space",
+        "size",
+        "limit",
+        "thumbnail",
+    ]),
+    // ---- Advanced -> Epic & Wine ----
     app(
         "panel.eos-overlay",
         "settings.field.panel_eos_overlay.label",
@@ -672,16 +507,6 @@ pub(super) const ADVANCED: &[FieldSpec] = &[
         "link",
     ]),
     app(
-        "showValveProton",
-        "settings.field.show_valve_proton.label",
-        Advanced,
-        "settings.group.wine",
-        Toggle,
-    )
-    .help("settings.field.show_valve_proton.help")
-    .tooltip("settings.field.show_valve_proton.tip")
-    .keywords(&["proton", "valve", "steam"]),
-    app(
         "iroriCompatToolsPath",
         "settings.field.compat_tools_path.label",
         Advanced,
@@ -690,17 +515,40 @@ pub(super) const ADVANCED: &[FieldSpec] = &[
     )
     .help("settings.field.compat_tools_path.help")
     .tooltip("settings.field.compat_tools_path.tip")
+    .placeholder(Key("settings.field.compat_tools_path.placeholder"))
     .keywords(&["proton", "wine", "download", "folder", "path", "ge-proton"]),
     app(
-        "downloadProtonToSteam",
-        "settings.field.download_proton_to_steam.label",
+        "defaultWinePrefixDir",
+        "settings.field.default_wine_prefix_dir.label",
         Advanced,
         "settings.group.wine",
-        Toggle,
+        Text(TextKind::Directory),
     )
-    .help("settings.field.download_proton_to_steam.help")
-    .tooltip("settings.field.download_proton_to_steam.tip")
-    .keywords(&["proton", "steam", "compatibilitytools"]),
+    .help("settings.field.default_wine_prefix_dir.help")
+    .tooltip("settings.field.default_wine_prefix_dir.tip")
+    .keywords(&["prefix", "path", "wineprefix"]),
+    app(
+        "iroriCrossoverBottlesPath",
+        "settings.field.crossover_bottles_path.label",
+        Advanced,
+        "settings.group.wine",
+        Text(TextKind::Directory),
+    )
+    .tag(Verbatim("CrossOver"))
+    .help("settings.field.crossover_bottles_path.help")
+    .tooltip("settings.field.crossover_bottles_path.tip")
+    .placeholder(Verbatim("~/Library/Application Support/CrossOver/Bottles"))
+    .keywords(&["crossover", "bottle", "bottles", "path", "mac"]),
+    app(
+        "defaultSteamPath",
+        "settings.field.default_steam_path.label",
+        Advanced,
+        "settings.group.wine",
+        Text(TextKind::Directory),
+    )
+    .help("settings.field.default_steam_path.help")
+    .tooltip("settings.field.default_steam_path.tip")
+    .keywords(&["steam", "proton", "path"]),
     app(
         "iroriProtonCpuLevel",
         "settings.field.proton_cpu_level.label",
@@ -709,6 +557,7 @@ pub(super) const ADVANCED: &[FieldSpec] = &[
         Choice(PROTON_CPU_LEVEL),
     )
     .help("settings.field.proton_cpu_level.help")
+    .tooltip("settings.field.proton_cpu_level.tip")
     .keywords(&[
         "proton",
         "cachyos",
@@ -720,39 +569,52 @@ pub(super) const ADVANCED: &[FieldSpec] = &[
         "processor",
     ]),
     app(
+        "showValveProton",
+        "settings.field.show_valve_proton.label",
+        Advanced,
+        "settings.group.wine",
+        Toggle,
+    )
+    .help("settings.field.show_valve_proton.help")
+    .tooltip("settings.field.show_valve_proton.tip")
+    .keywords(&["proton", "valve", "steam"]),
+    app(
+        "action.open-windows-files",
+        "settings.field.action_open_windows_files.label",
+        Advanced,
+        "settings.group.wine",
+        Action(ActionKind::OpenWindowsFiles),
+    )
+    .help("settings.field.action_open_windows_files.help")
+    .tooltip("settings.field.action_open_windows_files.tip")
+    .keywords(&[
+        "exe",
+        "msi",
+        "bat",
+        "reg",
+        "double click",
+        "open with",
+        "file",
+        "wine",
+        "default",
+    ]),
+    app(
         "allowInstallationBrokenAnticheat",
         "settings.field.allow_installation_broken_anticheat.label",
         Advanced,
         "settings.group.installs",
         Toggle,
     )
+    .tag(Verbatim("Linux"))
     .help("settings.field.allow_installation_broken_anticheat.help")
     .tooltip("settings.field.allow_installation_broken_anticheat.tip")
     .keywords(&["anticheat", "eac", "battleye", "denied"]),
-    app(
-        "disableLogs",
-        "settings.field.disable_logs.label",
-        Advanced,
-        "settings.group.diagnostics",
-        Toggle,
-    )
-    .help("settings.field.disable_logs.help")
-    .tooltip("settings.field.disable_logs.tip")
-    .keywords(&["log", "debug"]),
-    app(
-        "action.open-logs",
-        "settings.field.action_open_logs.label",
-        Advanced,
-        "settings.group.diagnostics",
-        Action(ActionKind::OpenLogsFolder),
-    )
-    .tooltip("settings.field.action_open_logs.tip")
-    .keywords(&["log", "folder", "open"]),
+    // ---- Advanced -> Imports (rendered by ImportsPanel; indexed here for search) ----
     app(
         "action.import-heroic",
         "settings.field.action_import_heroic.label",
         Advanced,
-        "settings.group.maintenance",
+        "settings.group.imports",
         Action(ActionKind::ImportHeroic),
     )
     .help("settings.field.action_import_heroic.help")
@@ -762,7 +624,7 @@ pub(super) const ADVANCED: &[FieldSpec] = &[
         "action.import-lutris",
         "settings.field.action_import_lutris.label",
         Advanced,
-        "settings.group.maintenance",
+        "settings.group.imports",
         Action(ActionKind::ImportLutris),
     )
     .help("settings.field.action_import_lutris.help")
@@ -772,7 +634,7 @@ pub(super) const ADVANCED: &[FieldSpec] = &[
         "action.import-bottles",
         "settings.field.action_import_bottles.label",
         Advanced,
-        "settings.group.maintenance",
+        "settings.group.imports",
         Action(ActionKind::ImportBottles),
     )
     .help("settings.field.action_import_bottles.help")
@@ -782,7 +644,7 @@ pub(super) const ADVANCED: &[FieldSpec] = &[
         "action.import-faugus",
         "settings.field.action_import_faugus.label",
         Advanced,
-        "settings.group.maintenance",
+        "settings.group.imports",
         Action(ActionKind::ImportFaugus),
     )
     .help("settings.field.action_import_faugus.help")
@@ -792,7 +654,7 @@ pub(super) const ADVANCED: &[FieldSpec] = &[
         "iroriLauncherImports.lutris",
         "settings.field.launcher_sync_lutris.label",
         Advanced,
-        "settings.group.maintenance",
+        "settings.group.imports",
         Toggle,
     )
     .help("settings.field.launcher_sync.help")
@@ -801,7 +663,7 @@ pub(super) const ADVANCED: &[FieldSpec] = &[
         "iroriLauncherImports.bottles",
         "settings.field.launcher_sync_bottles.label",
         Advanced,
-        "settings.group.maintenance",
+        "settings.group.imports",
         Toggle,
     )
     .help("settings.field.launcher_sync.help")
@@ -810,7 +672,7 @@ pub(super) const ADVANCED: &[FieldSpec] = &[
         "iroriLauncherImports.faugus",
         "settings.field.launcher_sync_faugus.label",
         Advanced,
-        "settings.group.maintenance",
+        "settings.group.imports",
         Toggle,
     )
     .help("settings.field.launcher_sync.help")
@@ -819,32 +681,12 @@ pub(super) const ADVANCED: &[FieldSpec] = &[
         "action.import-playnite",
         "settings.field.action_import_playnite.label",
         Advanced,
-        "settings.group.maintenance",
+        "settings.group.imports",
         Action(ActionKind::ImportPlaynite),
     )
     .help("settings.field.action_import_playnite.help")
     .tooltip("settings.field.action_import_playnite.tip")
     .keywords(&["playnite", "import", "migrate", "playtime", "windows"]),
-    app(
-        "action.clear-caches",
-        "settings.field.action_clear_caches.label",
-        Advanced,
-        "settings.group.maintenance",
-        Action(ActionKind::ClearCaches),
-    )
-    .help("settings.field.action_clear_caches.help")
-    .tooltip("settings.field.action_clear_caches.tip")
-    .keywords(&["cache", "clear", "artwork", "refresh"]),
-    app(
-        "action.reset-settings",
-        "settings.field.action_reset_settings.label",
-        Advanced,
-        "settings.group.maintenance",
-        Action(ActionKind::ResetSettings),
-    )
-    .help("settings.field.action_reset_settings.help")
-    .tooltip("settings.field.action_reset_settings.tip")
-    .keywords(&["reset", "defaults", "factory"]),
 ];
 
 pub(super) const SAVES: &[FieldSpec] = &[
@@ -919,4 +761,14 @@ pub(super) const SAVES: &[FieldSpec] = &[
         "differential",
         "limit",
     ]),
+    app(
+        "action.reset-settings",
+        "settings.field.action_reset_settings.label",
+        Saves,
+        "settings.group.danger_zone",
+        Action(ActionKind::ResetSettings),
+    )
+    .help("settings.field.action_reset_settings.help")
+    .tooltip("settings.field.action_reset_settings.tip")
+    .keywords(&["reset", "defaults", "factory", "redefinir", "danger"]),
 ];

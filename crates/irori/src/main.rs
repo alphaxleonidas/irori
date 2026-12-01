@@ -154,6 +154,7 @@ fn main() -> Result<()> {
     limit_malloc_arenas();
 
     let backend = Backend::start(stores::build)?;
+    stores::install_sideload_bridge(&backend);
     let last_crash = crash::take_last_crash();
     let (tx, rx) = mpsc::unbounded::<ShellCommand>();
     {
@@ -179,6 +180,7 @@ fn main() -> Result<()> {
     application.run(move |cx| {
         gpui_kit::init(cx);
         crash::install_pending(last_crash, cx);
+        irori_ui::i18n::apply_system_language_on_first_run(&backend);
         irori_ui::init(backend.clone(), cx);
         irori_ui::i18n::register(strings::CATALOGS);
         irori_ui::hooks::install(stores::hooks(), cx);
@@ -200,6 +202,10 @@ fn main() -> Result<()> {
         if let Some(xbox) = stores::XBOX.get() {
             irori_manage::install_xbox_store(xbox.clone(), cx);
         }
+        if let Some(recomp) = stores::RECOMP.get() {
+            irori_manage::install_recomp_store(recomp.clone(), cx);
+            irori_game::install_recomp_store(recomp.clone(), cx);
+        }
         if let Some(sideload) = stores::SIDELOAD.get() {
             irori_library::install_sideload_store(sideload.clone(), cx);
             if let Some(launchers) = stores::LAUNCHERS.get() {
@@ -212,6 +218,24 @@ fn main() -> Result<()> {
         }
         actions::bind_keys(cx);
         cx.set_quit_mode(QuitMode::Explicit);
+        {
+            let shutdown_backend = backend.clone();
+            cx.on_app_quit(move |_| {
+                let b = shutdown_backend.clone();
+                async move {
+                    let worker = b.clone();
+                    let handle = b.spawn(async move {
+                        let _ = tokio::time::timeout(
+                            std::time::Duration::from_secs(5),
+                            worker.shutdown(),
+                        )
+                        .await;
+                    });
+                    let _ = handle.await;
+                }
+            })
+            .detach();
+        }
         let prefs = backend.settings.app().ui.clone();
         irori_ui::theme::apply(&prefs, None, cx);
 
@@ -433,6 +457,9 @@ fn handle_cli(cli: &Cli, app: &Arc<Mutex<AppHandles>>, cx: &mut App) {
     if let Some(id) = &cli.open {
         open_main_window(app, cx);
         nav::navigate(Route::Game(id.clone()), cx);
+    }
+    if let Some(tab) = &cli.stores_tab {
+        irori_manage::request_stores_tab(tab, cx);
     }
     if let Some(route) = &cli.route {
         open_main_window(app, cx);
@@ -728,7 +755,9 @@ fn start_tray(
         return;
     }
     let dark = settings.dark_tray_icon;
-    let task = irori_ui::state::run_infallible(cx, async move { tray::start(tx, dark).await });
+    let generic = settings.generic_tray_icon;
+    let task =
+        irori_ui::state::run_infallible(cx, async move { tray::start(tx, dark, generic).await });
     cx.spawn(async move |cx| {
         let Some(Some(handle)) = task.await else {
             cx.update(|cx| open_main_window(&app, cx));
@@ -736,11 +765,34 @@ fn start_tray(
         };
         app.lock().tray = Some(handle.clone());
         cx.update(|cx| {
+            watch_icon_for_tray(handle.clone(), (dark, generic), cx);
             watch_replay_for_tray(handle.clone(), cx);
             watch_recent_for_tray(handle, cx);
         });
     })
     .detach();
+}
+
+/// Keep the tray icon in step with `darkTrayIcon` and `iroriGenericTrayIcon`.
+#[cfg(target_os = "linux")]
+fn watch_icon_for_tray(handle: tray::TrayHandle, initial: (bool, bool), cx: &mut App) {
+    let settings = models(cx).settings.clone();
+    let last = std::rc::Rc::new(std::cell::Cell::new(initial));
+    let rev = std::rc::Rc::new(std::cell::Cell::new(0u64));
+    let apply = move |cx: &mut App| {
+        let app = &settings.read(cx).app;
+        let next = (app.dark_tray_icon, app.generic_tray_icon);
+        if last.replace(next) != next {
+            let next_rev = rev.get().wrapping_add(1);
+            rev.set(next_rev);
+            let h = handle.clone();
+            let b = irori_ui::backend(cx);
+            b.spawn(async move { tray::set_icon(&h, next.0, next.1, next_rev).await });
+        }
+    };
+    apply(cx);
+    let observed = models(cx).settings.clone();
+    cx.observe(&observed, move |_, cx| apply(cx)).detach();
 }
 
 /// Offer "Save clip" in the tray while the replay buffer records. It starts

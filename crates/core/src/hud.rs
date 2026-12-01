@@ -13,6 +13,26 @@ pub const DEFAULT_TOGGLE_HUD: &str = "Shift_R+F12";
 /// Default MangoHud preset cycling shortcut matching MangoHud's factory default.
 pub const DEFAULT_TOGGLE_PRESET: &str = "Shift_R+F10";
 
+/// Default lower FPS threshold (red up to this value) for `fps_color_change`.
+pub const DEFAULT_FPS_COLOR_LOW: u32 = 30;
+
+/// Default upper FPS threshold (yellow up to this value, green above) for `fps_color_change`.
+pub const DEFAULT_FPS_COLOR_HIGH: u32 = 60;
+
+/// Minimum allowed FPS color threshold value.
+pub const MIN_FPS_COLOR_THRESHOLD: u32 = 1;
+
+/// Maximum allowed FPS color threshold value.
+pub const MAX_FPS_COLOR_THRESHOLD: u32 = 999;
+
+const fn default_fps_color_low() -> u32 {
+    DEFAULT_FPS_COLOR_LOW
+}
+
+const fn default_fps_color_high() -> u32 {
+    DEFAULT_FPS_COLOR_HIGH
+}
+
 /// Active HUD backend for the host operating system.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -421,14 +441,21 @@ pub struct MangoHudProfile {
     pub palette: HudColorPalette,
     pub custom_colors: ThemeHudColors,
     pub fps_color_change: bool,
+    #[serde(default = "default_fps_color_low")]
+    pub fps_color_low: u32,
+    #[serde(default = "default_fps_color_high")]
+    pub fps_color_high: u32,
 
     // Hardware selection and labels
     pub gpu_selection: GpuSelection,
     pub gpu_label_override: String,
     pub cpu_label_override: String,
 
-    // Native Linux OpenGL legacy wrapper (`mangohud` LD_PRELOAD)
-    pub opengl_legacy_wrapper: bool,
+    // Linux OpenGL wrapper (`mangohud` LD_PRELOAD), enabled by default for both
+    // native Linux and Wine/Proton games. Opt out per game if a title conflicts
+    // with LD_PRELOAD.
+    #[serde(default)]
+    pub disable_opengl_wrapper: bool,
     pub mangohud_dlsym: bool,
 
     /// Last manual selection made under [`HudPreset::Custom`] (vertical).
@@ -494,10 +521,12 @@ impl MangoHudProfile {
             palette: HudColorPalette::MangoHudDefault,
             custom_colors: ThemeHudColors::default(),
             fps_color_change: false,
+            fps_color_low: DEFAULT_FPS_COLOR_LOW,
+            fps_color_high: DEFAULT_FPS_COLOR_HIGH,
             gpu_selection: GpuSelection::AutoDedicated,
             gpu_label_override: String::new(),
             cpu_label_override: String::new(),
-            opengl_legacy_wrapper: false,
+            disable_opengl_wrapper: false,
             mangohud_dlsym: true,
             saved_custom: None,
             saved_custom_horizontal: None,
@@ -506,8 +535,15 @@ impl MangoHudProfile {
         profile
     }
 
+    /// Whether Linux launches should wrap the game with the `mangohud` command
+    /// (`LD_PRELOAD`) so OpenGL games (native Linux and Wine/Proton) also show
+    /// the HUD alongside Vulkan/DXVK/VKD3D titles.
+    pub const fn uses_opengl_wrapper(&self) -> bool {
+        !self.disable_opengl_wrapper
+    }
+
     /// Apply a preset's metric and layout toggles while preserving the user's
-    /// hotkey, GPU selection, custom labels, palette and legacy wrapper choice.
+    /// hotkey, GPU selection, custom labels, palette and OpenGL wrapper choice.
     ///
     /// Leaving [`HudPreset::Custom`] or [`HudPreset::CustomHorizontal`] stores
     /// the current selection in its dedicated slot, and choosing it again
@@ -799,6 +835,24 @@ impl MangoHudProfile {
     /// include in MangoHud's in-game preset cycle (`[preset 6]`).
     pub const fn has_custom_horizontal_preset(&self) -> bool {
         matches!(self.preset, HudPreset::CustomHorizontal) || self.saved_custom_horizontal.is_some()
+    }
+
+    /// Normalized `(low, high)` FPS color thresholds guaranteed to satisfy
+    /// `1 <= low < high <= 999`.
+    pub fn effective_fps_color_thresholds(&self) -> (u32, u32) {
+        let low = self
+            .fps_color_low
+            .clamp(MIN_FPS_COLOR_THRESHOLD, MAX_FPS_COLOR_THRESHOLD - 1);
+        let high = self.fps_color_high.clamp(low + 1, MAX_FPS_COLOR_THRESHOLD);
+        (low, high)
+    }
+
+    /// Update the low and high FPS color cutoffs, clamping so `1 <= low < high <= 999`.
+    pub fn set_fps_color_thresholds(&mut self, low: u32, high: u32) {
+        let low = low.clamp(MIN_FPS_COLOR_THRESHOLD, MAX_FPS_COLOR_THRESHOLD - 1);
+        let high = high.clamp(low + 1, MAX_FPS_COLOR_THRESHOLD);
+        self.fps_color_low = low;
+        self.fps_color_high = high;
     }
 
     /// Ordered preset cycle starting with `self.preset` so MangoHud launches
@@ -1110,6 +1164,11 @@ pub fn sanitize_game_id_for_filename(id: &str) -> String {
     }
 }
 
+/// Maximum character length for MangoHud `gpu_text` / `cpu_text` labels so
+/// they stay inside column 1 of MangoHud's 3-column vertical ImGui table
+/// without overlapping column 2 values (even at `100%` or with `hud_compact`).
+pub const MAX_HUD_LABEL_CHARS: usize = 11;
+
 /// Strip MangoHud config delimiters and control characters from custom GPU/CPU labels.
 pub fn sanitize_hud_label(label: &str) -> String {
     label
@@ -1118,6 +1177,30 @@ pub fn sanitize_hud_label(label: &str) -> String {
         .collect::<String>()
         .trim()
         .to_string()
+}
+
+/// Truncate a sanitized HUD hardware label to at most [`MAX_HUD_LABEL_CHARS`]
+/// characters, appending ASCII `"..."` (MangoHud's default font atlas omits
+/// Unicode `U+2026`) and trimming dangling separators before the ellipsis.
+pub fn truncate_hud_label(label: &str) -> String {
+    const ELLIPSIS: &str = "...";
+    const PREFIX_CHARS: usize = MAX_HUD_LABEL_CHARS - ELLIPSIS.len();
+
+    let trimmed = label.trim();
+    if trimmed.chars().count() <= MAX_HUD_LABEL_CHARS {
+        return trimmed.to_string();
+    }
+
+    let raw_prefix: String = trimmed.chars().take(PREFIX_CHARS).collect();
+    let clean_prefix = raw_prefix.trim_end_matches(|c: char| {
+        c.is_whitespace() || matches!(c, '/' | '\\' | '-' | '_' | ':' | '.' | '(' | '[')
+    });
+    let prefix = if clean_prefix.is_empty() {
+        raw_prefix.as_str()
+    } else {
+        clean_prefix
+    };
+    format!("{prefix}{ELLIPSIS}")
 }
 
 /// Normalize a hex color string to 6 uppercase ASCII hex digits (`RRGGBB`),
@@ -1158,6 +1241,21 @@ mod tests {
             sanitize_hud_label("RX 9070 XT #1=fast,ok;+yes\r\n"),
             "RX 9070 XT 1fastokyes"
         );
+    }
+
+    #[test]
+    fn truncate_hud_label_caps_long_labels_with_ascii_ellipsis() {
+        assert_eq!(truncate_hud_label(""), "");
+        assert_eq!(truncate_hud_label("RX 9070 XT"), "RX 9070 XT");
+        assert_eq!(truncate_hud_label("RTX 4070 Ti"), "RTX 4070 Ti");
+        assert_eq!(truncate_hud_label("R7 7800X3D"), "R7 7800X3D");
+        assert_eq!(truncate_hud_label("RX 6600/6600 XT/6600M"), "RX 6600...");
+        assert_eq!(truncate_hud_label("RX 9070/9070 XT/9070 GRE"), "RX 9070...");
+        assert_eq!(truncate_hud_label("RX 6600 - TEST TEST TEST"), "RX 6600...");
+        assert_eq!(truncate_hud_label("RTX 4070 Super"), "RTX 4070...");
+        assert_eq!(truncate_hud_label("Placa Vídeo Dedicada"), "Placa Ví...");
+        assert_eq!(truncate_hud_label("////////////"), "////////...");
+        assert!(truncate_hud_label("RX 6600/6600 XT/6600M").chars().count() <= MAX_HUD_LABEL_CHARS);
     }
 
     #[test]
@@ -1447,5 +1545,79 @@ mod tests {
         let before = profile.custom_snapshot();
         profile.apply_preset(HudPreset::Custom);
         assert_eq!(profile.custom_snapshot(), before);
+    }
+
+    #[test]
+    fn legacy_opengl_wrapper_false_json_defaults_to_wrapper_enabled() {
+        let legacy: MangoHudProfile =
+            serde_json::from_str(r#"{"openglLegacyWrapper":false,"mangohudDlsym":true}"#).unwrap();
+        assert!(!legacy.disable_opengl_wrapper);
+        assert!(legacy.uses_opengl_wrapper());
+        assert!(legacy.mangohud_dlsym);
+
+        let opted_out: MangoHudProfile =
+            serde_json::from_str(r#"{"disableOpenglWrapper":true,"mangohudDlsym":false}"#).unwrap();
+        assert!(opted_out.disable_opengl_wrapper);
+        assert!(!opted_out.uses_opengl_wrapper());
+        assert!(!opted_out.mangohud_dlsym);
+    }
+
+    #[test]
+    fn fps_color_thresholds_default_clamp_and_respect_per_game_scope() {
+        let legacy: MangoHudProfile = serde_json::from_str("{}").unwrap();
+        assert_eq!(
+            legacy.effective_fps_color_thresholds(),
+            (DEFAULT_FPS_COLOR_LOW, DEFAULT_FPS_COLOR_HIGH)
+        );
+
+        let mut global = GlobalHudSettings {
+            mode: GlobalHudMode::IroriProfile,
+            ..Default::default()
+        };
+        global.mangohud.fps_color_change = true;
+        global.mangohud.set_fps_color_thresholds(60, 120);
+        assert_eq!(global.mangohud.effective_fps_color_thresholds(), (60, 120));
+
+        // InheritGlobal picks up global custom thresholds.
+        let inherited = GameHudSettings::default();
+        let ResolvedHud::MangoHudProfile(resolved_inherited) =
+            resolve_effective_hud(&global, &inherited, false, false, HudBackend::MangoHud)
+        else {
+            panic!("expected MangoHudProfile");
+        };
+        assert_eq!(
+            resolved_inherited.effective_fps_color_thresholds(),
+            (60, 120)
+        );
+
+        // Per-game Custom starts from global and stays isolated on edits.
+        let mut per_game = GameHudSettings {
+            mode: GameHudMode::Custom,
+            ..Default::default()
+        };
+        per_game.ensure_custom_from(&global);
+        assert_eq!(
+            per_game
+                .custom_mangohud
+                .as_ref()
+                .unwrap()
+                .effective_fps_color_thresholds(),
+            (60, 120)
+        );
+        per_game
+            .custom_mangohud
+            .as_mut()
+            .unwrap()
+            .set_fps_color_thresholds(90, 90);
+        assert_eq!(
+            per_game
+                .custom_mangohud
+                .as_ref()
+                .unwrap()
+                .effective_fps_color_thresholds(),
+            (90, 91)
+        );
+        // Global remains untouched.
+        assert_eq!(global.mangohud.effective_fps_color_thresholds(), (60, 120));
     }
 }

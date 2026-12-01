@@ -23,7 +23,9 @@ pub mod auth;
 mod error;
 pub mod friends;
 pub mod library;
+pub mod news;
 pub mod reception;
+pub mod releases;
 pub mod search;
 pub mod tags;
 
@@ -40,6 +42,8 @@ pub use library::{
     AppDetails, Category, Genre, Metacritic, Movie, OwnedGame, Platforms, ReleaseDate,
     Requirements, Screenshot, SharedApp, StoreRating,
 };
+pub use news::{NewsKind, SteamNewsItem};
 pub use reception::ReviewSummary;
+pub use releases::{ReleaseFeedKind, StoreReleaseItem};
 pub use search::{StoreHit, app_id_in};
 pub use tags::TagVotes;

@@ -53,6 +53,9 @@ pub struct Cli {
     /// `ea`, `ubisoft`, `rockstar`): `--open-launcher <id>`,
     /// `irori://launcher/<id>`. Its shortcuts use it.
     pub open_launcher: Option<String>,
+    /// Optional tab inside `Route::Stores` (`stores`, `deals`, `recomp`), from
+    /// `irori://stores/<tab>`.
+    pub stores_tab: Option<String>,
     pub version: bool,
     pub help: bool,
 }
@@ -145,8 +148,17 @@ impl Cli {
             }
             "library" => self.route = Some(Route::Library),
             "downloads" | "updates" => self.route = Some(Route::Downloads),
-            "accounts" => self.route = Some(Route::Accounts),
-            "stores" => self.route = Some(Route::Stores),
+            "accounts" => {
+                self.route = Some(Route::Stores);
+                self.stores_tab = Some("stores".into());
+            }
+            "stores" => {
+                self.route = Some(Route::Stores);
+                self.stores_tab = url
+                    .path_segments()
+                    .and_then(|mut s| s.find(|p| !p.is_empty()).map(decode))
+                    .filter(|s| is_slug(s));
+            }
             "stats" => {
                 // `irori://stats/year[/<year>]` opens the Year in review.
                 let mut rest = url
@@ -172,7 +184,12 @@ impl Cli {
                     .path_segments()
                     .and_then(|mut s| s.find(|p| !p.is_empty()).map(decode))
                     .unwrap_or_else(|| "general".to_string());
-                self.route = Some(Route::Settings(section.into()));
+                if matches!(section.as_str(), "accounts" | "account" | "login") {
+                    self.route = Some(Route::Stores);
+                    self.stores_tab = Some("stores".into());
+                } else {
+                    self.route = Some(Route::Settings(section.into()));
+                }
             }
             _ => {}
         }

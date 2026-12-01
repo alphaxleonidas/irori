@@ -21,6 +21,7 @@ pub mod known_fixes;
 pub mod launchbox;
 pub mod logs;
 pub mod lutris_import;
+pub mod news_feeds;
 pub mod pc_check;
 pub mod playnite;
 pub mod program_icon;
@@ -28,7 +29,9 @@ pub mod protocol;
 pub mod releases;
 pub mod shortcuts;
 pub mod steamgrid;
+pub mod title_match;
 pub mod vndb;
+pub mod web_images;
 pub mod wiki;
 pub mod wine_launchers;
 

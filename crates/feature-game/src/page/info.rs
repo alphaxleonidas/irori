@@ -8,7 +8,6 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::skeleton::Skeleton;
 use gpui_kit::component::switch::Switch;
-use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Sizable as _, StyledExt as _, h_flex, v_flex,
 };
@@ -18,71 +17,36 @@ use gpui_kit::{
     SharedString, Styled, Window, div, rems,
 };
 use irori_core::{GameId, GameInfo};
+use irori_ui::components::{CapsuleTab, CapsuleTabs};
 use irori_ui::i18n::{t, t_args};
 use irori_ui::{backend, models};
 
-use super::rich_text::rich_text;
 use super::{GamePage, InfoTab};
+use irori_ui::rich_text::rich_text;
 
 use crate::dlc;
 use crate::i18n::status_label;
 use crate::load::{Load, looks_like_html};
 use crate::state::{ActionInputs, PrimaryAction, completion_percent};
 
-/// Width of the details column, in rem.
-const SIDE_COLUMN_REM: f32 = 24.;
-
-/// About how wide the main column is on a page `page_rem` wide, in rem: the
-/// page less its insets, the other columns and the gaps between them.
-pub(super) fn main_column_rem(page_rem: f32) -> f32 {
-    let layout = Layout::for_page(page_rem);
-    let side = if layout == Layout::Three {
-        SIDE_COLUMN_REM + 2.
-    } else {
-        0.
-    };
-    let cover = if layout == Layout::Stacked {
-        0.
-    } else {
-        layout.cover_rem() + 2.
-    };
-    // `px_8` on both sides, and the strip card's own padding.
-    page_rem - 4. - 1.5 - cover - side
-}
+/// Pages at least this wide (in rem) use the two-column layout.
+pub(super) const TWO_COLUMN_REM: f32 = 58.;
 
 /// How the body's columns are arranged for the page's width.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Layout {
-    /// Cover column, main column, details column.
-    Three,
-    /// Cover column and main column; the details close the main column.
+    /// Main content column beside the inspector sidebar.
     Two,
-    /// Everything in one column, the cover column first.
+    /// Single column with the inspector below main content.
     Stacked,
 }
 
 impl Layout {
-    /// Pages at least this wide (in rem) get three columns.
-    const THREE_REM: f32 = 84.;
-    /// Pages at least this wide (in rem) get two columns.
-    const TWO_REM: f32 = 50.;
-
     fn for_page(page_rem: f32) -> Self {
-        if page_rem >= Self::THREE_REM {
-            Layout::Three
-        } else if page_rem >= Self::TWO_REM {
+        if page_rem >= TWO_COLUMN_REM {
             Layout::Two
         } else {
             Layout::Stacked
-        }
-    }
-
-    /// Width of the cover, in rem.
-    fn cover_rem(self) -> f32 {
-        match self {
-            Layout::Three => 16.,
-            Layout::Two => 13.,
-            Layout::Stacked => 11.,
         }
     }
 }
@@ -121,7 +85,7 @@ pub(super) fn changelog_excerpt(text: &str, budget: usize) -> (&str, bool) {
 }
 
 impl GamePage {
-    fn tabs(&self) -> Vec<(InfoTab, SharedString)> {
+    pub(super) fn tabs(&self, cx: &App) -> Vec<(InfoTab, SharedString)> {
         let mut tabs = vec![(InfoTab::About, t("game.info.tab_about"))];
         if let Some(list) = self.achievements.ready().filter(|a| !a.is_empty()) {
             let unlocked = list.iter().filter(|a| a.is_unlocked()).count();
@@ -143,6 +107,9 @@ impl GamePage {
         if extra.is_some_and(|e| !e.requirements.is_empty()) {
             tabs.push((InfoTab::Requirements, t("game.info.tab_requirements")));
         }
+        if self.has_news_tab(cx) {
+            tabs.push((InfoTab::News, t("game.info.tab_news")));
+        }
         if extra.is_some_and(|e| e.changelog.as_ref().is_some_and(|c| !c.trim().is_empty())) {
             tabs.push((InfoTab::Changelog, t("game.info.tab_changelog")));
         }
@@ -162,23 +129,30 @@ impl GamePage {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let tabs = self.tabs();
+        let tabs = self.tabs(cx);
         if !tabs.iter().any(|(t, _)| *t == self.tab) {
             self.tab = InfoTab::About;
         }
         let selected = tabs.iter().position(|(t, _)| *t == self.tab).unwrap_or(0);
         let kinds: Vec<InfoTab> = tabs.iter().map(|(t, _)| *t).collect();
-        let bar = TabBar::new("game-tabs")
-            .underline()
+        let bar = CapsuleTabs::new("game-tabs")
             .selected_index(selected)
-            .children(tabs.into_iter().map(|(_, label)| Tab::new().label(label)))
+            .children(tabs.into_iter().map(|(tab, label)| {
+                let icon = match tab {
+                    InfoTab::About => IconName::Info,
+                    InfoTab::Achievements => IconName::Trophy,
+                    InfoTab::Compatibility => IconName::ShieldCheck,
+                    InfoTab::Requirements => IconName::Cpu,
+                    InfoTab::News => IconName::Megaphone,
+                    InfoTab::Changelog => IconName::ScrollText,
+                    InfoTab::Extras => IconName::Package,
+                    InfoTab::Mods => IconName::Puzzle,
+                };
+                CapsuleTab::new(label).icon(icon)
+            }))
             .on_click(cx.listener(move |this, ix: &usize, window, cx| {
                 if let Some(t) = kinds.get(*ix) {
-                    this.tab = *t;
-                    if *t == InfoTab::Extras {
-                        this.load_extras(window, cx);
-                    }
-                    cx.notify();
+                    this.select_tab(*t, window, cx);
                 }
             }));
         let content = match self.tab {
@@ -188,60 +162,117 @@ impl GamePage {
                 .render_compat(cx)
                 .unwrap_or_else(|| div().into_any_element()),
             InfoTab::Requirements => self.render_requirements(cx),
+            InfoTab::News => self.render_news(game, window, cx),
             InfoTab::Changelog => self.render_changelog(cx),
             InfoTab::Extras => self.render_extras(game, window, cx),
             InfoTab::Mods => self.render_mods(game, window, cx),
         };
-        let trailer = self.render_trailer(cx);
-        let strip = self.render_screenshot_strip(window, cx);
+        let left_off = self.render_left_off_callout(game, cx);
+        let media = self.render_media_card(window, cx);
+        let install_setup = self.render_install_setup_card(game, cx);
         let details = self.render_details_panel(game, cx);
         let copies = self.render_copies(cx);
         let possible = self.render_possible_copies(cx);
         let timeline = self.render_timeline(window, cx);
         let related = self.render_related(game, cx);
-        let page = self.page_rem(window).unwrap_or(f32::MAX);
+        let page = self
+            .page_rem(window)
+            .unwrap_or(super::PAGE_DEFAULT_WIDTH_REM);
         let layout = Layout::for_page(page);
-        let cover = self.render_cover_column(game, layout.cover_rem(), cx);
+        let main_rem = super::main_column_rem(page);
+        let split_about =
+            self.tab == InfoTab::About && main_rem >= super::media::ULTRAWIDE_MAIN_REM;
+        let tabs_and_below: AnyElement = if split_about {
+            let side_slot: AnyElement = if main_rem >= super::media::SUPERWIDE_MAIN_REM {
+                h_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .items_start()
+                    .gap_6()
+                    .child(div().flex_1().min_w(rems(22.)).child(timeline))
+                    .when_some(related, |row, rel| {
+                        row.child(div().flex_1().min_w(rems(22.)).child(rel))
+                    })
+                    .into_any_element()
+            } else {
+                v_flex()
+                    .flex_1()
+                    .min_w(rems(22.))
+                    .gap_5()
+                    .child(timeline)
+                    .children(related)
+                    .into_any_element()
+            };
+            let about_row = h_flex()
+                .w_full()
+                .items_start()
+                .gap_6()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(rems(26.))
+                        .max_w(rems(52.))
+                        .child(content),
+                )
+                .child(side_slot);
+            v_flex()
+                .w_full()
+                .gap_4()
+                .child(bar)
+                .child(about_row)
+                .into_any_element()
+        } else {
+            v_flex()
+                .w_full()
+                .gap_5()
+                .child(v_flex().w_full().gap_4().child(bar).child(content))
+                .child(timeline)
+                .children(related)
+                .into_any_element()
+        };
         let main = v_flex()
             .flex_1()
             .min_w_0()
             .w_full()
-            .gap_8()
-            .children(trailer)
-            .children(strip)
-            .child(v_flex().w_full().gap_4().child(bar).child(content))
-            .child(timeline)
-            .children(related);
+            .gap_5()
+            .children(left_off)
+            .children(media)
+            .child(tabs_and_below);
         let side = v_flex()
             .gap_4()
+            .child(install_setup)
             .child(details)
             .children(copies)
             .children(possible)
-            .when(game.is_installed, |v| v.children(self.setup.clone()))
             .children(self.overlay.clone());
-        let row = |d: gpui_kit::Div| d.w_full().flex().flex_row().items_start().gap_8();
+        let side_w = super::side_column_rem(page);
         let body = match layout {
-            Layout::Three => row(div())
-                .child(cover)
+            Layout::Two => div()
+                .w_full()
+                .flex()
+                .flex_row()
+                .items_start()
+                .gap_6()
                 .child(main)
-                .child(side.w(rems(SIDE_COLUMN_REM)).flex_shrink_0()),
-            Layout::Two => row(div()).child(cover).child(main.child(side.w_full())),
+                .child(side.w(rems(side_w)).flex_shrink_0()),
             Layout::Stacked => div()
                 .w_full()
                 .flex()
                 .flex_col()
                 .items_start()
-                .gap_8()
-                .child(cover)
+                .gap_6()
                 .child(main)
                 .child(side.w_full()),
         };
+        let has_hints = irori_ui::controller_hint::current(cx).active && self.panel.is_none();
+        let pad_x = super::page_pad_x_rem(page);
         div()
             .id("game-body")
             .w_full()
             .flex_shrink_0()
-            .px_8()
-            .pb_8()
+            .px(rems(pad_x))
+            .pt_5()
+            .when_else(has_hints, |d| d.pb_16(), |d| d.pb_8())
             .child(body)
             .into_any_element()
     }
@@ -302,6 +333,7 @@ impl GamePage {
         v_flex()
             .max_w(rems(52.))
             .gap_6()
+            .children(crate::recomp_setup::render_game_page_card(&self.id, cx))
             .child(v_flex().gap_2().child(body).children(igdb).children(vndb))
             .children(dlcs)
             .children(self.render_redmod(game, cx))
@@ -654,10 +686,28 @@ mod tests {
 
     #[test]
     fn columns_follow_the_page_width() {
-        assert_eq!(Layout::for_page(120.), Layout::Three);
-        assert_eq!(Layout::for_page(84.), Layout::Three);
-        assert_eq!(Layout::for_page(70.), Layout::Two);
+        assert_eq!(Layout::for_page(120.), Layout::Two);
+        assert_eq!(Layout::for_page(58.), Layout::Two);
+        assert_eq!(Layout::for_page(57.9), Layout::Stacked);
         assert_eq!(Layout::for_page(30.), Layout::Stacked);
+    }
+
+    #[test]
+    fn responsive_bands_scale_padding_inspector_and_main_width() {
+        assert_eq!(crate::page::page_pad_x_rem(40.), 1.0);
+        assert_eq!(crate::page::page_pad_x_rem(92.), 2.0);
+        assert_eq!(crate::page::page_pad_x_rem(128.), 2.5);
+        assert_eq!(crate::page::page_pad_x_rem(177.), 3.0);
+
+        assert_eq!(crate::page::side_column_rem(62.), 20.5);
+        assert_eq!(crate::page::side_column_rem(92.), 22.5);
+        assert_eq!(crate::page::side_column_rem(128.), 25.5);
+        assert_eq!(crate::page::side_column_rem(177.), 28.5);
+
+        assert!(crate::page::main_column_rem(62.) < 50.);
+        assert!(crate::page::main_column_rem(93.) >= 50.);
+        assert!(crate::page::main_column_rem(128.) >= crate::page::media::ULTRAWIDE_MAIN_REM);
+        assert!(crate::page::main_column_rem(177.) >= crate::page::media::SUPERWIDE_MAIN_REM);
     }
 
     #[test]

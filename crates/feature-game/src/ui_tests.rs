@@ -79,9 +79,8 @@ impl Store for FakeStore {
         (app_name == self.game.app_name).then(|| self.game.clone())
     }
     async fn extra_info(&self, _: &str) -> anyhow::Result<ExtraInfo> {
-        // The Steam game's page names a trailer (never played here: it would
-        // reach the network).
-        let videos = (self.game.runner() == Runner::Steam)
+        let is_steam = self.game.runner() == Runner::Steam;
+        let videos = is_steam
             .then(|| irori_core::Video {
                 name: "Launch trailer".into(),
                 thumbnail: None,
@@ -89,11 +88,35 @@ impl Store for FakeStore {
             })
             .into_iter()
             .collect();
+        let screenshots = if is_steam {
+            vec![
+                "https://example.invalid/s1.jpg".into(),
+                "https://example.invalid/s2.jpg".into(),
+            ]
+        } else {
+            Vec::new()
+        };
         Ok(ExtraInfo {
             description: Some("A test game.".into()),
             videos,
+            screenshots,
             ..Default::default()
         })
+    }
+    async fn achievements(&self, _: &str, _: &str) -> anyhow::Result<Vec<irori_core::Achievement>> {
+        if self.game.runner() != Runner::Steam {
+            return Ok(Vec::new());
+        }
+        let mk = |id: &str, name: &str, u: Option<&str>| irori_core::Achievement {
+            id: id.into(),
+            key: id.into(),
+            visible: true,
+            name: name.into(),
+            unlocked_at: u.map(String::from),
+            ..Default::default()
+        };
+        let a = mk("a1", "First Portal", Some("2026-01-01T00:00:00Z"));
+        Ok(vec![a, mk("a2", "Still Alive", None)])
     }
     async fn install_info(
         &self,
@@ -253,6 +276,14 @@ fn settle() {
 }
 
 fn open_page(cx: &mut TestAppContext, id: GameId) -> (Backend, AnyWindowHandle, Entity<GamePage>) {
+    open_page_with_compat(cx, id, crate::CompatibilityInfo::default())
+}
+
+fn open_page_with_compat(
+    cx: &mut TestAppContext,
+    id: GameId,
+    compat: crate::CompatibilityInfo,
+) -> (Backend, AnyWindowHandle, Entity<GamePage>) {
     // This integration test receives events from the real Tokio backend.
     cx.executor().allow_parking();
     let b = backend();
@@ -263,8 +294,8 @@ fn open_page(cx: &mut TestAppContext, id: GameId) -> (Backend, AnyWindowHandle, 
         crate::init(cx);
         // Keep the compatibility panel off the network.
         crate::install_hooks(
-            crate::GameHooks::new().with_compatibility(Arc::new(|_, _| {
-                gpui_kit::Task::ready(Ok(crate::CompatibilityInfo::default()))
+            crate::GameHooks::new().with_compatibility(Arc::new(move |_, _| {
+                gpui_kit::Task::ready(Ok(compat.clone()))
             })),
             cx,
         );
@@ -657,6 +688,81 @@ fn a_page_without_trailers_has_no_stage(cx: &mut TestAppContext) {
     });
 }
 
+#[gpui_kit::test]
+fn hero_kpi_badges_tabs_and_cinema_media(cx: &mut TestAppContext) {
+    let hltb = crate::HowLongToBeat {
+        main: Some(11.),
+        main_extra: Some(14.),
+        completionist: Some(19.),
+        url: None,
+    };
+    let compat = crate::CompatibilityInfo {
+        protondb_tier: Some("Platinum".into()),
+        steam_deck: Some(crate::SteamDeckStatus::Verified),
+        how_long_to_beat: Some(hltb),
+        ..Default::default()
+    };
+    let (_b, handle, page) = open_page_with_compat(cx, steam_game().id(), compat);
+    let mut vcx = VisualTestContext::from_window(handle, cx);
+    vcx.run_until_parked();
+    let expected = [
+        "game-hero-banner",
+        "game-kpi-strip",
+        "kpi-playtime",
+        "kpi-achievements",
+        "kpi-hltb",
+        "kpi-rating",
+        "game-install-setup",
+        "game-media-card",
+        "trailer-stage",
+        "hero-badge-deck",
+    ];
+    for sel in expected {
+        assert!(vcx.debug_bounds(sel).is_some(), "missing {sel}");
+    }
+    assert!(
+        vcx.debug_bounds("game-hltb-card").is_none(),
+        "HowLongToBeat is consolidated into kpi-hltb instead of duplicated in the inspector"
+    );
+    let click = |vcx: &mut VisualTestContext, sel: &'static str| {
+        let b = vcx.debug_bounds(sel).expect(sel);
+        vcx.simulate_click(b.center(), gpui_kit::Modifiers::default());
+        vcx.run_until_parked();
+    };
+    let tab = |vcx: &mut VisualTestContext| vcx.update(|_, cx| page.read(cx).active_tab());
+    click(&mut vcx, "hero-badge-protondb");
+    assert_eq!(tab(&mut vcx), crate::InfoTab::Compatibility);
+    click(&mut vcx, "kpi-achievements");
+    assert_eq!(tab(&mut vcx), crate::InfoTab::Achievements);
+    for (k, exp) in [
+        ("pagedown", crate::InfoTab::Compatibility),
+        ("pageup", crate::InfoTab::Achievements),
+    ] {
+        cx.dispatch_keystroke(handle, Keystroke::parse(k).expect("keystroke"));
+        vcx.run_until_parked();
+        assert_eq!(tab(&mut vcx), exp);
+    }
+    click(&mut vcx, "media-shot-0");
+    assert!(vcx.debug_bounds("media-screenshot-stage").is_some());
+}
+
+#[gpui_kit::test]
+fn controller_hint_bar_follows_gamepad_and_mouse(cx: &mut TestAppContext) {
+    use irori_ui::controller_hint::{HintFamily, set_active};
+    let (_b, handle, _page) = open_page(cx, test_game().id());
+    let mut vcx = VisualTestContext::from_window(handle, cx);
+    vcx.run_until_parked();
+    assert!(vcx.debug_bounds("game-controller-hints").is_none());
+    vcx.update(|_, cx| set_active(HintFamily::PlayStation, cx));
+    vcx.run_until_parked();
+    assert!(vcx.debug_bounds("game-controller-hints").is_some());
+    let hero = vcx.debug_bounds("game-hero-banner").expect("hero banner");
+    let pt = hero.origin + gpui_kit::point(gpui_kit::px(8.), gpui_kit::px(8.));
+    vcx.simulate_click(pt, gpui_kit::Modifiers::default());
+    vcx.run_until_parked();
+    assert!(vcx.debug_bounds("game-controller-hints").is_none());
+}
+
 #[test]
 fn settings_open_where_they_apply() {
     use crate::ops::settings_section;
@@ -677,5 +783,172 @@ fn settings_open_where_they_apply() {
     assert_eq!(
         settings_section(&GameId::new(Runner::Launchers, "battlenet:wow")),
         None
+    );
+}
+
+#[gpui_kit::test]
+fn more_actions_dropdown_stays_within_visible_bounds_below_trigger(cx: &mut TestAppContext) {
+    use gpui_kit::component::button::Button;
+    use gpui_kit::component::menu::PopupMenu;
+    use gpui_kit::component::popover::Popover;
+    use gpui_kit::{
+        Bounds, InteractiveElement as _, ParentElement as _, Render, Styled as _, WindowBounds,
+        div, point, px, size,
+    };
+
+    cx.executor().allow_parking();
+    let b = backend();
+    let shared = b.clone();
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        irori_ui::init(shared, cx);
+        crate::init(cx);
+        crate::install_hooks(
+            crate::GameHooks::new().with_compatibility(Arc::new(move |_, _| {
+                gpui_kit::Task::ready(Ok(crate::CompatibilityInfo::default()))
+            })),
+            cx,
+        );
+    });
+    let id = GameId::new(Runner::Legendary, "installed-quest");
+    let win_bounds = Bounds::new(point(px(0.), px(0.)), size(px(1280.), px(720.)));
+    let (handle, page) = cx.update(|cx| {
+        gpui_kit::open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(win_bounds)),
+                ..Default::default()
+            },
+            cx,
+            |window, cx| cx.new(|cx| GamePage::new(id.clone(), window, cx)),
+        )
+        .expect("open window")
+    });
+    settle();
+    cx.run_until_parked();
+
+    let mut vcx = VisualTestContext::from_window(handle, cx);
+    vcx.run_until_parked();
+
+    let trigger = vcx
+        .debug_bounds("game-more-trigger")
+        .expect("game-more-trigger");
+    let measured = vcx.update(|_, cx| page.read(cx).more_anchor_bottom());
+    assert_eq!(
+        measured,
+        Some(trigger.bottom()),
+        "GamePage should record the More actions button bottom edge during prepaint"
+    );
+
+    // Clicking the real More actions trigger opens the dropdown and moves focus into it.
+    let focus_before = vcx.update(|window, cx| window.focused(cx));
+    vcx.simulate_click(trigger.center(), gpui_kit::Modifiers::default());
+    vcx.run_until_parked();
+    let focus_while_open = vcx.update(|window, cx| window.focused(cx));
+    assert_ne!(
+        focus_while_open, focus_before,
+        "clicking More actions should open and focus the PopupMenu"
+    );
+    vcx.dispatch_keystroke(handle, Keystroke::parse("escape").expect("escape"));
+    vcx.run_until_parked();
+
+    // Render the exact `build_menu` + `rating_submenu` output inside a Popover
+    // anchored at the same vertical position as the hero's More actions button
+    // so we can assert its painted bounds stay below the trigger and inside
+    // `visible_bounds(window)`.
+    struct MenuHost {
+        menu: Entity<PopupMenu>,
+        trigger_top: gpui_kit::Pixels,
+        trigger_bottom: gpui_kit::Pixels,
+    }
+    impl Render for MenuHost {
+        fn render(
+            &mut self,
+            _: &mut gpui_kit::Window,
+            _: &mut gpui_kit::Context<Self>,
+        ) -> impl gpui_kit::IntoElement {
+            let menu = self.menu.clone();
+            let trigger_h = (self.trigger_bottom - self.trigger_top).max(px(32.));
+            div().size_full().pt(self.trigger_top).pl(px(400.)).child(
+                Popover::new("test-more-actions-popover")
+                    .appearance(false)
+                    .default_open(true)
+                    .trigger(Button::new("test-more-trigger").h(trigger_h).label("..."))
+                    .content(move |_, _, _| {
+                        div()
+                            .debug_selector(|| "test-more-actions-menu".into())
+                            .child(menu.clone())
+                    }),
+            )
+        }
+    }
+
+    let weak_page = page.downgrade();
+    let (menu_win, _host) = cx.update(|cx| {
+        gpui_kit::open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(win_bounds)),
+                ..Default::default()
+            },
+            cx,
+            |window, cx| {
+                let menu_id = id.clone();
+                let anchor_bottom = trigger.bottom();
+                let menu = PopupMenu::build(window, cx, move |menu, window, cx| {
+                    let menu = crate::page::build_menu(
+                        menu,
+                        &menu_id,
+                        crate::page::MenuOptions {
+                            shortcuts_exist: Some(false),
+                            store_url: Some("https://example.invalid/game".into()),
+                            page: Some(weak_page.clone()),
+                            in_recent: false,
+                            anchor_bottom: Some(anchor_bottom),
+                        },
+                        window,
+                        cx,
+                    );
+                    crate::page::rating_submenu(menu, &menu_id, window, cx)
+                });
+                cx.new(|_| MenuHost {
+                    menu,
+                    trigger_top: trigger.top(),
+                    trigger_bottom: trigger.bottom(),
+                })
+            },
+        )
+        .expect("open menu host window")
+    });
+    for _ in 0..2 {
+        cx.update_window(menu_win, |_, window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        })
+        .expect("draw menu host");
+        cx.run_until_parked();
+    }
+    let mut mvcx = VisualTestContext::from_window(menu_win, cx);
+    mvcx.run_until_parked();
+
+    let visible = mvcx.update(|window, _| irori_ui::style::visible_bounds(window));
+    let menu_bounds = mvcx
+        .debug_bounds("test-more-actions-menu")
+        .expect("test-more-actions-menu");
+    assert!(
+        menu_bounds.top() >= visible.top(),
+        "menu top ({:?}) overflowed above visible top ({:?})",
+        menu_bounds.top(),
+        visible.top(),
+    );
+    assert!(
+        menu_bounds.bottom() <= visible.bottom(),
+        "menu bottom ({:?}) overflowed below visible bottom ({:?})",
+        menu_bounds.bottom(),
+        visible.bottom(),
+    );
+    assert!(
+        menu_bounds.top() >= trigger.bottom() - px(1.),
+        "menu top ({:?}) overlapped above trigger bottom ({:?})",
+        menu_bounds.top(),
+        trigger.bottom(),
     );
 }

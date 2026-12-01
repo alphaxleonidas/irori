@@ -2,7 +2,6 @@
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::collapsible::Collapsible;
 use gpui_kit::component::tag::Tag;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{
@@ -12,18 +11,23 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, AnyView, App, ClickEvent, Div, ElementId, Hsla, InteractiveElement as _,
     IntoElement, ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _,
-    Window, div, rems,
+    Window, div, rems, transparent_black,
 };
-use irori_ui::i18n::{t, t_args};
+use irori_ui::i18n::t;
+use irori_ui::style::{KeyboardFocusable as _, TEXT_CONTRAST, legible};
 
 /// Decorations of one field row besides its control.
 #[derive(Default)]
 pub(crate) struct RowState {
     pub label: SharedString,
     pub help: SharedString,
+    /// Optional link placed below the help line.
+    pub help_link: Option<AnyElement>,
     /// `(id_key, text)` shown in a wrapped tooltip when hovering the label or its info icon.
     pub tooltip: Option<(SharedString, SharedString)>,
     pub tag: Option<SharedString>,
+    /// Optional status pill placed next to the label (such as Configured / Not set).
+    pub status: Option<AnyElement>,
     /// Shown as "Overridden" with this reset button next to the control.
     pub reset: Option<AnyElement>,
     pub disabled_reason: Option<SharedString>,
@@ -94,6 +98,7 @@ pub(crate) fn field_row(state: RowState, control: AnyElement, cx: &App) -> Div {
         .when_some(state.tag, |this, tag| {
             this.child(Tag::secondary().xsmall().outline().child(tag))
         })
+        .when_some(state.status, |this, status| this.child(status))
         .when(state.reset.is_some(), |this| {
             this.child(Tag::info().xsmall().child(t("settings.field.overridden")))
         });
@@ -103,7 +108,18 @@ pub(crate) fn field_row(state: RowState, control: AnyElement, cx: &App) -> Div {
         .flex_1()
         .child(label)
         .when(!state.help.is_empty(), |this| {
-            this.child(div().text_xs().text_color(muted).child(state.help))
+            this.child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .text_xs()
+                    .text_color(muted)
+                    .debug_selector(|| "field-row-help".into())
+                    .child(state.help),
+            )
+        })
+        .when_some(state.help_link, |this, link| {
+            this.child(h_flex().w_full().min_w_0().items_center().child(link))
         })
         .when_some(state.disabled_reason, |this, reason| {
             this.child(
@@ -222,47 +238,6 @@ pub(crate) fn paired_field_row(pair: PairedRow, cx: &App) -> Div {
         .children(error)
 }
 
-/// Collapsible container holding advanced or niche options for one sub-tab.
-pub(crate) fn more_options_disclosure(
-    id: impl Into<ElementId>,
-    open: bool,
-    count: usize,
-    on_toggle: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-    build_content: impl FnOnce() -> AnyElement,
-) -> AnyElement {
-    let id = id.into();
-    let label = if open {
-        t("settings.form.hide_options")
-    } else {
-        t_args(
-            "settings.form.more_options",
-            &[("count", &count.to_string())],
-        )
-    };
-    let icon = if open {
-        IconName::ChevronUp
-    } else {
-        IconName::ChevronDown
-    };
-    let mut box_ = Collapsible::new().w_full().open(open).child(
-        h_flex().pt_3().child(
-            Button::new(id.clone())
-                .outline()
-                .small()
-                .icon(icon)
-                .label(label)
-                .on_click(on_toggle),
-        ),
-    );
-    if open {
-        box_ = box_.content(irori_ui::motion::fade_in(
-            (id, "content"),
-            div().pt_1().child(build_content()),
-        ));
-    }
-    box_.into_any_element()
-}
-
 /// Compact sub-heading inside a section, with an optional one-line summary.
 pub(crate) fn group_header(
     title: impl Into<SharedString>,
@@ -378,4 +353,79 @@ pub(crate) fn muted(text: impl Into<SharedString>, cx: &App) -> Div {
         .text_sm()
         .text_color(cx.theme().muted_foreground)
         .child(text.into())
+}
+
+/// Click callback stored by [`SegmentedOption`].
+pub(crate) type ClickHandler = Box<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
+
+/// One option in [`segmented_choice`].
+pub(crate) struct SegmentedOption {
+    pub id: ElementId,
+    pub debug_id: String,
+    pub label: SharedString,
+    pub selected: bool,
+    pub on_click: ClickHandler,
+}
+
+/// Compact one-click segmented rail for short choice settings.
+pub(crate) fn segmented_choice(
+    options: impl IntoIterator<Item = SegmentedOption>,
+    disabled: bool,
+    cx: &App,
+) -> AnyElement {
+    let theme = cx.theme();
+    let (primary, bg, border, fg, muted, hover_bg, radius) = (
+        theme.primary,
+        theme.background,
+        theme.border,
+        theme.foreground,
+        theme.muted_foreground,
+        theme.secondary_hover,
+        theme.radius,
+    );
+    let active_fg = legible(primary, &[bg, theme.secondary], TEXT_CONTRAST, cx);
+
+    h_flex()
+        .p_0p5()
+        .gap_1()
+        .rounded(radius)
+        .bg(bg)
+        .border_1()
+        .border_color(border)
+        .flex_wrap()
+        .when(disabled, |d| d.opacity(0.5))
+        .children(options.into_iter().map(move |opt| {
+            let on_click = opt.on_click;
+            let debug_id = opt.debug_id;
+            h_flex()
+                .id(opt.id)
+                .debug_selector(move || debug_id.clone())
+                .items_center()
+                .justify_center()
+                .px_2p5()
+                .py_1()
+                .rounded_md()
+                .border_1()
+                .text_xs()
+                .whitespace_nowrap()
+                .when(!disabled, |d| d.cursor_pointer().keyboard_focusable(cx))
+                .when(opt.selected, |d| {
+                    d.bg(primary.opacity(0.18))
+                        .border_color(primary)
+                        .text_color(active_fg)
+                        .font_semibold()
+                })
+                .when(!opt.selected, |d| {
+                    d.border_color(transparent_black())
+                        .text_color(muted)
+                        .when(!disabled, |d| {
+                            d.hover(move |s| s.bg(hover_bg).text_color(fg))
+                        })
+                })
+                .child(opt.label)
+                .when(!disabled, |d| {
+                    d.on_click(move |event, window, cx| on_click(event, window, cx))
+                })
+        }))
+        .into_any_element()
 }

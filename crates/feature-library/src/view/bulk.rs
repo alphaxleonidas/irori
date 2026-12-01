@@ -1007,6 +1007,10 @@ impl LibraryView {
                 .child(
                     h_flex()
                         .id("library-bulk-bar")
+                        .track_focus(self.nav_focus.band(super::gamepad_nav::Band::Bulk))
+                        .on_key_down(cx.listener(|this, e, window, cx| {
+                            this.on_band_key_down(super::gamepad_nav::Band::Bulk, e, window, cx);
+                        }))
                         .gap_2()
                         .px_3()
                         .py_2()
@@ -1135,6 +1139,7 @@ fn uninstall_all(games: Vec<Arc<GameInfo>>, window: &mut Window, cx: &mut gpui_k
         remove_prefix: false,
         delete_files: true,
         remove_settings: false,
+        remove_user_data: false,
     };
     let task = irori_ui::run(cx, async move {
         let mut failed = Vec::new();

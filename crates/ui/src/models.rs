@@ -14,7 +14,7 @@ use irori_core::{
 };
 use irori_services::{
     AppUpdateStatus, CategoryIndex, ComponentReport, DownloadQueueSnapshot, LibrarySnapshot,
-    UserData,
+    UserData, WebDownloadSnapshot,
 };
 use tokio::sync::broadcast::error::{RecvError, TryRecvError};
 
@@ -109,11 +109,19 @@ pub struct DownloadsModel {
     pub queue: DownloadQueueSnapshot,
     /// Single files: offline installers, patches, goodies.
     pub files: Vec<irori_services::FileDownload>,
+    /// Direct-link and opt-in BitTorrent downloads.
+    pub web: WebDownloadSnapshot,
 }
 
 /// What the update manager knows about components.
 pub struct ComponentsModel {
     pub report: Arc<ComponentReport>,
+}
+
+/// Revision bumped whenever cached news, follow/mute state, or feeds change.
+#[derive(Default)]
+pub struct NewsModel {
+    pub revision: u64,
 }
 
 /// Accounts of every store and connectivity.
@@ -226,6 +234,7 @@ pub struct Models {
     pub sessions: Entity<SessionModel>,
     pub app_update: Entity<AppUpdateModel>,
     pub components: Entity<ComponentsModel>,
+    pub news: Entity<NewsModel>,
 }
 
 impl Global for Models {}
@@ -273,6 +282,7 @@ pub(crate) fn install(cx: &mut App) {
     let downloads = cx.new(|_| DownloadsModel {
         queue: b.downloads(),
         files: b.file_downloads(),
+        web: b.web_downloads(),
     });
     let (users, accounts) = accounts_now(cx);
     let accounts = cx.new(|_| AccountsModel {
@@ -295,6 +305,7 @@ pub(crate) fn install(cx: &mut App) {
     let components = cx.new(|_| ComponentsModel {
         report: b.component_updates(),
     });
+    let news = cx.new(|_| NewsModel::default());
     cx.set_global(Models {
         library,
         statuses,
@@ -305,6 +316,7 @@ pub(crate) fn install(cx: &mut App) {
         sessions,
         app_update,
         components,
+        news,
     });
     spawn_pump(cx);
 }
@@ -352,6 +364,7 @@ fn apply(batch: Vec<Event>, resync: bool, cx: &mut App) {
     let mut settings = resync;
     let mut app_update = resync;
     let mut components = resync;
+    let mut news = false;
     let mut statuses: Vec<Event> = Vec::new();
     let mut changed_game = None;
 
@@ -379,6 +392,7 @@ fn apply(batch: Vec<Event>, resync: bool, cx: &mut App) {
             // The Sunshine panel follows the settings model.
             Event::SunshineChanged => settings = true,
             Event::ComponentUpdatesChanged => components = true,
+            Event::NewsChanged => news = true,
             Event::GameSettingsChanged(id) => changed_game = Some(id),
             Event::Connectivity(online) => {
                 m.accounts.update(cx, |a, cx| {
@@ -473,6 +487,12 @@ fn apply(batch: Vec<Event>, resync: bool, cx: &mut App) {
             cx.notify();
         });
     }
+    if news {
+        m.news.update(cx, |n, cx| {
+            n.revision = n.revision.wrapping_add(1);
+            cx.notify();
+        });
+    }
     if app_update {
         let status = b.app_update();
         m.app_update.update(cx, |u, cx| {
@@ -483,10 +503,11 @@ fn apply(batch: Vec<Event>, resync: bool, cx: &mut App) {
         });
     }
     if downloads {
-        let (queue, files) = (b.downloads(), b.file_downloads());
+        let (queue, files, web) = (b.downloads(), b.file_downloads(), b.web_downloads());
         m.downloads.update(cx, |d, cx| {
             d.queue = queue;
             d.files = files;
+            d.web = web;
             cx.notify();
         });
     }
